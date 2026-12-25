@@ -9,6 +9,7 @@ import sys
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pyarrow as pa
@@ -2798,3 +2799,819 @@ def test_features_custom_contract_rejections_and_input_copy(tmp_path: Path) -> N
     t5 = pq.read_table(res_mut.features_5m_path)
     assert t5.column("mid_close").to_pylist() == t5.column("c_mut").to_pylist()
     assert all(v != 999.0 for v in t5.column("mid_close").to_pylist())
+
+
+# =============================================================================
+# Stage 2c: Gate 3/4 sandbox, check-feature CLI, INV-L1, Branch A, L1-8..L1-12
+# =============================================================================
+
+
+def _stage2c_write_draft(
+    ws_dir: Path,
+    name: str,
+    py_body: str,
+    *,
+    timeframe: str = "5m",
+    periods: list[int] | None = None,
+    depends_on: list[str] | None = None,
+    outputs: list[str] | None = None,
+    warmup_bars: int = 24,
+    imports: str = "import numpy as np\nimport pandas as pd\n",
+    note: str = "zero denom returns 0.0",
+) -> tuple[Path, Path]:
+    drafts = ws_dir / "_drafts"
+    drafts.mkdir(parents=True, exist_ok=True)
+    md_p = drafts / f"{name}.md"
+    py_p = drafts / f"{name}.py"
+    md_p.write_text(
+        _make_stage2b_md(
+            name=name,
+            timeframe=timeframe,
+            periods=periods,
+            depends_on=depends_on,
+            outputs=outputs,
+            warmup_bars=warmup_bars,
+            note=note,
+        ),
+        encoding="utf-8",
+    )
+    py_p.write_text(
+        _make_stage2b_py(
+            py_body,
+            name=name,
+            timeframe=timeframe,
+            periods=periods,
+            depends_on=depends_on,
+            outputs=outputs,
+            warmup_bars=warmup_bars,
+            imports=imports,
+        ),
+        encoding="utf-8",
+    )
+    return md_p, py_p
+
+
+def _stage2c_build_fixture(
+    tmp_path: Path,
+    *,
+    symbols: tuple[str, ...] = ("AUD_USD", "USD_JPY"),
+    start: str = "2020-06-20 00:00:00",
+    n_minutes: int = 22 * 24 * 60,
+    extra_2025: bool = True,
+) -> tuple[Path, Config, Path, Path]:
+    """Build a synthetic 2-symbol dataset (~288 1h train bars, ~3,456 5m train bars)."""
+    from data_layer.build import run_build
+
+    cfg_path, cfg, ws, lock = _make_stage2b_config(tmp_path)
+    (ws / "_drafts").mkdir(parents=True, exist_ok=True)
+    for idx, sym in enumerate(symbols):
+        tbl = make_raw_1m(
+            symbols=(sym,),
+            start=start,
+            n_minutes=n_minutes,
+            base_price=1.1 + 0.5 * idx,
+            seed=20260 + idx,
+        )
+        _write_table(tbl, cfg.paths.raw_parquet_dir / f"{sym.lower()}_2020.parquet")
+        if extra_2025:
+            t25 = make_raw_1m(
+                symbols=(sym,),
+                start=f"{BLIND_START} 00:00:00",
+                n_minutes=120,
+                base_price=1.1 + 0.5 * idx,
+                seed=20265 + idx,
+            )
+            _write_table(t25, cfg.paths.raw_parquet_dir / f"{sym.lower()}_2025.parquet")
+    res, code = run_build(cfg, workspace_root=ws, git_hash="a" * 40, requirements_lock_path=lock)
+    assert code == 0 and res.status == "ok" and res.build_id is not None
+    return cfg_path, cfg, ws, lock
+
+
+class _Stage2cPositiveSpec(NamedTuple):
+    name: str
+    timeframe: str
+    periods: tuple[int, ...]
+    depends_on: tuple[str, ...]
+    outputs: tuple[str, ...]
+    warmup_bars: int
+    imports: str
+    body: str
+
+
+_STAGE2C_EIGHT_POSITIVES: tuple[_Stage2cPositiveSpec, ...] = (
+    _Stage2cPositiveSpec(
+        name="zscore_close_24",
+        timeframe="5m",
+        periods=(24,),
+        depends_on=("mid_close",),
+        outputs=("zscore_close_24",),
+        warmup_bars=24,
+        imports="import numpy as np\nimport pandas as pd\n",
+        body=(
+            "    s = df['mid_close']\n"
+            "    mu = s.rolling(24, min_periods=24).mean()\n"
+            "    sd = s.rolling(24, min_periods=24).std()\n"
+            "    z = (s - mu) / sd.replace(0.0, np.nan)\n"
+            "    out = z.to_numpy(dtype=np.float64).copy()\n"
+            "    mask = mu.notna().to_numpy() & sd.notna().to_numpy()\n"
+            "    out[mask & np.isnan(out)] = 0.0\n"
+            "    return pd.DataFrame({'zscore_close_24': out}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="ewm_spread_24",
+        timeframe="5m",
+        periods=(24,),
+        depends_on=("mid_close",),
+        outputs=("ewm_spread_24",),
+        warmup_bars=24,
+        imports="import numpy as np\nimport pandas as pd\n",
+        body=(
+            "    s = df['mid_close']\n"
+            "    e = s.ewm(span=24, adjust=False, min_periods=24).mean()\n"
+            "    out = (s - e).to_numpy(dtype=np.float64).copy()\n"
+            "    return pd.DataFrame({'ewm_spread_24': out}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="rsi12_lag1",
+        timeframe="5m",
+        periods=(12,),
+        depends_on=("mid_close",),
+        outputs=("rsi12_lag1",),
+        warmup_bars=13,
+        imports="import numpy as np\nimport pandas as pd\nimport talib\n",
+        body=(
+            "    c = np.ascontiguousarray(df['mid_close'].to_numpy(dtype=np.float64))\n"
+            "    r = pd.Series(talib.RSI(c, timeperiod=12), index=df.index).shift(1)\n"
+            "    return pd.DataFrame({'rsi12_lag1': r.to_numpy(dtype=np.float64)}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="multi_out_bb_pos",
+        timeframe="5m",
+        periods=(24,),
+        depends_on=("mid_close",),
+        outputs=("bb_width_24", "bb_pos_24"),
+        warmup_bars=24,
+        imports="import numpy as np\nimport pandas as pd\nimport talib\n",
+        body=(
+            "    c = np.ascontiguousarray(df['mid_close'].to_numpy(dtype=np.float64))\n"
+            "    up, mid, lo = talib.BBANDS(c, timeperiod=24)\n"
+            "    width = up - lo\n"
+            "    valid = np.isfinite(up) & np.isfinite(mid) & np.isfinite(lo)\n"
+            "    pos = np.full(len(df), np.nan, dtype=np.float64)\n"
+            "    nz = valid & (width > 0.0)\n"
+            "    pos[nz] = (c[nz] - lo[nz]) / width[nz]\n"
+            "    pos[valid & (width == 0.0)] = 0.0\n"
+            "    return pd.DataFrame({'bb_width_24': width, 'bb_pos_24': pos}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="h1_mom_diff",
+        timeframe="1h",
+        periods=(6,),
+        depends_on=("mid_close",),
+        outputs=("h1_mom_diff",),
+        warmup_bars=6,
+        imports="import numpy as np\nimport pandas as pd\n",
+        body=(
+            "    d = df['mid_close'].diff(6).to_numpy(dtype=np.float64).copy()\n"
+            "    return pd.DataFrame({'h1_mom_diff': d}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="full_nan_copy_24",
+        timeframe="5m",
+        periods=(24,),
+        depends_on=("mid_close",),
+        outputs=("full_nan_copy_24",),
+        warmup_bars=24,
+        imports="import numpy as np\nimport pandas as pd\n",
+        body=(
+            "    c = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    out = np.full(len(df), np.nan, dtype=np.float64)\n"
+            "    sma = df['mid_close'].rolling(24, min_periods=24).mean().to_numpy(dtype=np.float64).copy()\n"
+            "    ok = np.isfinite(sma)\n"
+            "    out[ok] = c[ok] - sma[ok]\n"
+            "    return pd.DataFrame({'full_nan_copy_24': out}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="local_helper_range",
+        timeframe="5m",
+        periods=(24,),
+        depends_on=("mid_high", "mid_low"),
+        outputs=("local_helper_range",),
+        warmup_bars=24,
+        imports="import numpy as np\nimport pandas as pd\n",
+        body=(
+            "    def _span(hi, lo):\n"
+            "        return hi - lo\n"
+            "    raw_sp = _span(df['mid_high'], df['mid_low'])\n"
+            "    avg_sp = raw_sp.rolling(24, min_periods=24).mean()\n"
+            "    out = avg_sp.to_numpy(dtype=np.float64).copy()\n"
+            "    return pd.DataFrame({'local_helper_range': out}, index=df.index)"
+        ),
+    ),
+    _Stage2cPositiveSpec(
+        name="macd_kw_12_24_12",
+        timeframe="5m",
+        periods=(12, 24),
+        depends_on=("mid_close",),
+        outputs=("macd_kw_12_24_12",),
+        warmup_bars=35,
+        imports="import numpy as np\nimport pandas as pd\nimport talib\n",
+        body=(
+            "    c = np.ascontiguousarray(df['mid_close'].to_numpy(dtype=np.float64))\n"
+            "    m, _s, _h = talib.MACD(c, fastperiod=12, slowperiod=24, signalperiod=12)\n"
+            "    out = np.ascontiguousarray(m, dtype=np.float64)\n"
+            "    return pd.DataFrame({'macd_kw_12_24_12': out}, index=df.index)"
+        ),
+    ),
+)
+
+
+def test_stage2c_eight_positives_pass_and_move(tmp_path: Path) -> None:
+    from data_layer.gates import check_feature
+
+    _, cfg, ws, _ = _stage2c_build_fixture(tmp_path)
+    for spec in _STAGE2C_EIGHT_POSITIVES:
+        d_md, d_py = _stage2c_write_draft(
+            ws,
+            spec.name,
+            spec.body,
+            timeframe=spec.timeframe,
+            periods=list(spec.periods),
+            depends_on=list(spec.depends_on),
+            outputs=list(spec.outputs),
+            warmup_bars=spec.warmup_bars,
+            imports=spec.imports,
+        )
+        res, code = check_feature(spec.name, cfg=cfg, workspace_root=ws)
+        payload = json.loads(json.dumps(res.to_dict(), allow_nan=False))
+        assert set(payload.keys()) == {"status", "feature", "failed_gate", "reason"}
+        assert code == 0, f"{spec.name} failed: {payload}"
+        assert payload["status"] == "pass" and payload["feature"] == spec.name
+        assert payload["failed_gate"] is None and payload["reason"] is None
+        assert not d_md.exists() and not d_py.exists()
+        assert (ws / "custom_features" / f"{spec.name}.md").is_file()
+        assert (ws / "custom_features" / f"{spec.name}.py").is_file()
+
+    # Duplicate name already in custom_features -> exit 2, draft stays untouched
+    dup_md, dup_py = _stage2c_write_draft(
+        ws,
+        "zscore_close_24",
+        _STAGE2C_EIGHT_POSITIVES[0].body,
+        periods=[24],
+        depends_on=["mid_close"],
+        outputs=["zscore_close_24"],
+        warmup_bars=24,
+    )
+    res_dup, code_dup = check_feature("zscore_close_24", cfg=cfg, workspace_root=ws)
+    assert code_dup == 2 and res_dup.status == "fail"
+    assert dup_md.exists() and dup_py.exists()
+
+
+def test_stage2c_key_negatives_and_cow_trap(tmp_path: Path) -> None:
+    from data_layer.gates import check_feature
+
+    _, cfg, ws, _ = _stage2c_build_fixture(tmp_path)
+
+    neg_cases: list[tuple[str, str, int, str, int, str]] = [
+        # (name, timeframe, warmup_bars, expected_gate, expected_exit, body)
+        (
+            "neg_const_col",
+            "5m",
+            6,
+            "gate_3",
+            1,
+            "    out = np.full(len(df), 1.0, dtype=np.float64)\n"
+            "    return pd.DataFrame({'neg_const_col': out}, index=df.index)",
+        ),
+        (
+            "neg_bool_out",
+            "5m",
+            6,
+            "gate_3",
+            1,
+            "    return pd.DataFrame({'neg_bool_out': df['mid_close'] > 0.0}, index=df.index)",
+        ),
+        (
+            "neg_nan_after_wu",
+            "5m",
+            6,
+            "gate_3",
+            1,
+            "    out = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    out[-1] = np.nan\n"
+            "    return pd.DataFrame({'neg_nan_after_wu': out}, index=df.index)",
+        ),
+        (
+            "neg_inf_out",
+            "5m",
+            6,
+            "gate_3",
+            1,
+            "    out = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    out[-1] = np.inf\n"
+            "    return pd.DataFrame({'neg_inf_out': out}, index=df.index)",
+        ),
+        (
+            "neg_lookahead_z",
+            "5m",
+            24,
+            "gate_4",
+            1,
+            "    s = df['mid_close']\n"
+            "    z = (s - s.mean()) / s.std()\n"
+            "    return pd.DataFrame({'neg_lookahead_z': z.to_numpy(dtype=np.float64)}, index=df.index)",
+        ),
+        (
+            "neg_blind_comment",
+            "5m",
+            6,
+            "gate_1",
+            1,
+            "    # do not reference blind_spot\n"
+            "    return pd.DataFrame({'neg_blind_comment': df['mid_close']}, index=df.index)",
+        ),
+        (
+            "neg_resample_last",
+            "5m",
+            6,
+            "gate_1",
+            1,
+            "    return pd.DataFrame({'neg_resample_last': df.resample('1h').last()['mid_close']}, index=df.index)",
+        ),
+        (
+            "neg_cow_trap",
+            "5m",
+            6,
+            "gate_3",
+            1,
+            "    out = pd.DataFrame({'neg_cow_trap': np.full(len(df), np.nan, dtype=np.float64)}, index=df.index)\n"
+            "    out['neg_cow_trap'].iloc[6:] = df['mid_close'].iloc[6:].to_numpy(dtype=np.float64)\n"
+            "    return out",
+        ),
+    ]
+    for name, tf, wu, exp_gate, exp_exit, body in neg_cases:
+        d_md, d_py = _stage2c_write_draft(ws, name, body, timeframe=tf, periods=[], warmup_bars=wu)
+        res, code = check_feature(name, cfg=cfg, workspace_root=ws)
+        assert code == exp_exit, f"{name}: expected exit {exp_exit}, got {code} ({res})"
+        assert res.status == "fail" and res.failed_gate == exp_gate, f"{name}: got {res}"
+        # Failures must NEVER move files into custom_features/
+        assert d_md.exists() and d_py.exists()
+        assert not (ws / "custom_features" / f"{name}.py").exists()
+
+    # 1h feature selects features_1h (only ~288 1h bars vs ~3456 5m bars -> warmup=100 fails insufficient_sample)
+    d1_md, d1_py = _stage2c_write_draft(
+        ws,
+        "h1_too_long_wu",
+        "    return pd.DataFrame({'h1_too_long_wu': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        timeframe="1h",
+        periods=[],
+        warmup_bars=100,
+    )
+    res_h1, code_h1 = check_feature("h1_too_long_wu", cfg=cfg, workspace_root=ws)
+    assert code_h1 == 2 and res_h1.failed_gate == "insufficient_sample"
+    assert d1_md.exists() and d1_py.exists()
+
+    # Bad names (0x1f / on) -> exit 2
+    for bad_name in ("0x1f", "on", "../evil"):
+        res_bn, code_bn = check_feature(bad_name, cfg=cfg, workspace_root=ws)
+        assert code_bn == 2 and res_bn.status == "fail"
+
+    # Symlink in _drafts/ -> exit 2
+    ext_py = tmp_path / "ext_sym.py"
+    ext_py.write_text(
+        _make_stage2b_py(
+            "    return pd.DataFrame({'sym_feat': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+            name="sym_feat",
+            periods=[],
+            warmup_bars=0,
+        ),
+        encoding="utf-8",
+    )
+    (ws / "_drafts" / "sym_feat.md").write_text(
+        _make_stage2b_md(name="sym_feat", periods=[], warmup_bars=0), encoding="utf-8"
+    )
+    (ws / "_drafts" / "sym_feat.py").symlink_to(ext_py)
+    res_sym, code_sym = check_feature("sym_feat", cfg=cfg, workspace_root=ws)
+    assert code_sym == 2 and res_sym.status == "fail" and "symlink" in (res_sym.reason or "").lower()
+
+    # Output collision with existing custom feature -> gate_2 exit 1
+    _stage2c_write_draft(
+        ws,
+        "owner_feat",
+        "    return pd.DataFrame({'shared_col': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        periods=[],
+        outputs=["shared_col"],
+        warmup_bars=0,
+    )
+    r_own, c_own = check_feature("owner_feat", cfg=cfg, workspace_root=ws)
+    assert c_own == 0 and r_own.status == "pass"
+
+    _stage2c_write_draft(
+        ws,
+        "clash_feat",
+        "    return pd.DataFrame({'shared_col': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        periods=[],
+        outputs=["shared_col"],
+        warmup_bars=0,
+    )
+    r_cl, c_cl = check_feature("clash_feat", cfg=cfg, workspace_root=ws)
+    assert c_cl == 1 and r_cl.failed_gate == "gate_2" and "collides" in (r_cl.reason or "").lower()
+
+    # Child print() noise must NOT corrupt temp-file JSON result
+    _stage2c_write_draft(
+        ws,
+        "noisy_print_feat",
+        "    print('NOT_JSON_GARBAGE', '{bad')\n"
+        "    return pd.DataFrame({'noisy_print_feat': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        periods=[],
+        warmup_bars=0,
+    )
+    r_np, c_np = check_feature("noisy_print_feat", cfg=cfg, workspace_root=ws)
+    assert c_np == 0 and r_np.status == "pass"
+
+
+def test_stage2c_insufficient_sample_warmup720_n740(tmp_path: Path) -> None:
+    from data_layer.gates import check_feature
+
+    # 740 5m bars = 3700 minutes starting at TRAIN_START
+    _, cfg, ws, _ = _stage2c_build_fixture(
+        tmp_path,
+        symbols=("AUD_USD",),
+        start=f"{TRAIN_START} 00:00:00",
+        n_minutes=740 * 5,
+        extra_2025=False,
+    )
+    _stage2c_write_draft(
+        ws,
+        "wu720_short",
+        "    return pd.DataFrame({'wu720_short': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        periods=[],
+        warmup_bars=720,
+    )
+    res, code = check_feature("wu720_short", cfg=cfg, workspace_root=ws)
+    assert code == 2 and res.status == "fail" and res.failed_gate == "insufficient_sample"
+
+
+def test_stage2c_dual_symbol_sampling_picks_first_and_most_bars(tmp_path: Path) -> None:
+    from data_layer.build import run_build
+    from data_layer.gates import run_gate3_gate4_sandbox
+
+    _, cfg, ws, lock = _make_stage2b_config(tmp_path)
+    # AAA_USD: 100 5m bars (alpha first)
+    # MMM_USD: 120 5m bars (middle, must NOT be picked)
+    # ZZZ_USD: 200 5m bars (most valid train bars)
+    for idx, (sym, n5) in enumerate([("AAA_USD", 100), ("MMM_USD", 120), ("ZZZ_USD", 200)]):
+        t = make_raw_1m(
+            symbols=(sym,),
+            start=f"{TRAIN_START} 00:00:00",
+            n_minutes=n5 * 5,
+            base_price=1.0 + idx,
+            seed=50 + idx,
+        )
+        _write_table(t, cfg.paths.raw_parquet_dir / f"{sym}.parquet")
+    res_b, code_b = run_build(cfg, workspace_root=ws, git_hash="a" * 40, requirements_lock_path=lock)
+    assert code_b == 0 and res_b.status == "ok"
+
+    _, py_p = _stage2c_write_draft(
+        ws,
+        "dual_sym_ok",
+        "    return pd.DataFrame({'dual_sym_ok': df['mid_close'].to_numpy(dtype=np.float64)}, index=df.index)",
+        periods=[],
+        warmup_bars=10,
+    )
+    sb = run_gate3_gate4_sandbox(
+        py_path=py_p,
+        duckdb_dir=cfg.paths.duckdb_dir,
+        timeframe="5m",
+        depends_on=("mid_close",),
+        outputs=("dual_sym_ok",),
+        warmup_bars=10,
+    )
+    assert sb.ok, f"sandbox failed: {sb}"
+    assert [s.symbol for s in sb.samples] == ["AAA_USD", "ZZZ_USD"]
+    assert [s.rows for s in sb.samples] == [100, 200]
+    assert sb.vm_peak_kb is not None and sb.vm_peak_kb > 0
+    assert sb.ru_maxrss_kb is not None and sb.ru_maxrss_kb > 0
+
+
+def test_stage2c_gate4_cut_le_warmup_still_checks_mask_and_delta(tmp_path: Path) -> None:
+    from data_layer.gates import check_feature
+
+    _, cfg, ws, _ = _stage2c_build_fixture(
+        tmp_path,
+        symbols=("AUD_USD",),
+        start=f"{TRAIN_START} 00:00:00",
+        n_minutes=200 * 5,
+        extra_2025=False,
+    )
+    # With n=200, warmup=40: cuts are [20, 60, 120, 180].
+    # Leak future value ONLY at index 10 (< cut=20 <= warmup=40) via index 150 -> caught at cut=20!
+    _stage2c_write_draft(
+        ws,
+        "leak_before_warmup",
+        "    out = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+        "    out[10] = out[150]\n"
+        "    return pd.DataFrame({'leak_before_warmup': out}, index=df.index)",
+        periods=[],
+        warmup_bars=40,
+    )
+    res, code = check_feature("leak_before_warmup", cfg=cfg, workspace_root=ws)
+    assert code == 1 and res.failed_gate == "gate_4"
+    assert "cut=20" in (res.reason or ""), f"expected cut=20 failure, got: {res.reason!r}"
+
+
+def test_stage2c_inv_l1_branch_a_and_build_id_strict_regex(tmp_path: Path) -> None:
+    import re
+
+    import yaml
+
+    from data_layer.build import run_build
+    from data_layer.duckdb_util import open_duckdb
+    from data_layer.talib_registry import all_column_names
+    from data_layer.validate_raw import BASE_NUMERIC_COLUMNS
+
+    _, cfg, ws, lock = _stage2c_build_fixture(tmp_path)
+    bid_path = cfg.paths.wide_parquet_dir / "BUILD_ID"
+    blind_db = cfg.paths.duckdb_dir / "blind.duckdb"
+    train_db = cfg.paths.duckdb_dir / "train.duckdb"
+
+    old_bid = bid_path.read_text(encoding="utf-8")
+    assert re.fullmatch(r"[0-9a-f]{12}", old_bid)
+    blind_stat_before = blind_db.stat()
+
+    old_t5 = pq.read_table(cfg.paths.wide_parquet_dir / "features_5m.parquet")
+    old_t1 = pq.read_table(cfg.paths.wide_parquet_dir / "features_1h.parquet")
+    with open_duckdb(blind_db, read_only=True) as con_b:
+        old_b5_cols = [r[0] for r in con_b.execute("DESCRIBE features_5m").fetchall()]
+        old_b1_cols = [r[0] for r in con_b.execute("DESCRIBE features_1h").fetchall()]
+
+    # Add 1 custom 5m + 1 custom 1h feature directly into custom_features/ (simulate promoted features)
+    for name, tf, wu, body in [
+        (
+            "inv_m5",
+            "5m",
+            12,
+            "    return pd.DataFrame({'inv_m5': df['mid_close'].rolling(12).mean()}, index=df.index)",
+        ),
+        (
+            "inv_h1",
+            "1h",
+            6,
+            "    return pd.DataFrame({'inv_h1': df['mid_close'].rolling(6).mean()}, index=df.index)",
+        ),
+    ]:
+        (ws / "custom_features" / f"{name}.md").write_text(
+            _make_stage2b_md(name=name, timeframe=tf, periods=[wu], warmup_bars=wu), encoding="utf-8"
+        )
+        (ws / "custom_features" / f"{name}.py").write_text(
+            _make_stage2b_py(body, name=name, timeframe=tf, periods=[wu], warmup_bars=wu), encoding="utf-8"
+        )
+
+    res2, code2 = run_build(cfg, workspace_root=ws, git_hash="a" * 40, requirements_lock_path=lock)
+    assert code2 == 0 and res2.status == "ok" and res2.build_id is not None
+    new_bid = bid_path.read_text(encoding="utf-8")
+    assert new_bid == res2.build_id
+    assert re.fullmatch(r"[0-9a-f]{12}", new_bid)
+    assert new_bid != old_bid
+
+    # blind.duckdb inode & mtime strictly unchanged (Branch A)
+    blind_stat_after = blind_db.stat()
+    assert blind_stat_after.st_ino == blind_stat_before.st_ino
+    assert blind_stat_after.st_mtime_ns == blind_stat_before.st_mtime_ns
+
+    # INV-L1: every old column bit-equal on both features_5m & features_1h
+    new_t5 = pq.read_table(cfg.paths.wide_parquet_dir / "features_5m.parquet")
+    new_t1 = pq.read_table(cfg.paths.wide_parquet_dir / "features_1h.parquet")
+    assert new_t5.num_rows == old_t5.num_rows and new_t5.num_rows > 0
+    assert new_t1.num_rows == old_t1.num_rows and new_t1.num_rows > 0
+    assert old_t5.column("rsi_12").null_count > 0
+    assert "inv_m5" in new_t5.column_names and "inv_h1_1h" in new_t5.column_names
+    assert "inv_h1" in new_t1.column_names and "inv_h1_1h" not in new_t1.column_names
+    for old_t, new_t in ((old_t5, new_t5), (old_t1, new_t1)):
+        for col in old_t.column_names:
+            c_old = old_t.column(col).combine_chunks()
+            c_new = new_t.column(col).combine_chunks()
+            if pa.types.is_float64(c_old.type):
+                assert c_old.is_null().equals(c_new.is_null()), f"null mask mismatch in {col}"
+                a = c_old.to_numpy(zero_copy_only=False)
+                b = c_new.to_numpy(zero_copy_only=False)
+                assert np.array_equal(a.view(np.uint64), b.view(np.uint64)), f"bit mismatch in {col}"
+            else:
+                assert c_old.equals(c_new), f"mismatch in {col}"
+
+    # Metadata column sets match between train & blind (NO blind data rows queried)
+    with open_duckdb(train_db, read_only=True) as con_t:
+        t5_cols = [r[0] for r in con_t.execute("DESCRIBE features_5m").fetchall()]
+        t1_cols = [r[0] for r in con_t.execute("DESCRIBE features_1h").fetchall()]
+    with open_duckdb(blind_db, read_only=True) as con_b:
+        b5_cols = [r[0] for r in con_b.execute("DESCRIBE features_5m").fetchall()]
+        b1_cols = [r[0] for r in con_b.execute("DESCRIBE features_1h").fetchall()]
+    assert b5_cols == t5_cols and b1_cols == t1_cols
+    assert len(b5_cols) == len(old_b5_cols) + 2
+    assert len(b1_cols) == len(old_b1_cols) + 1
+
+    # catalog.yaml exact schema
+    cat = yaml.safe_load((ws / "catalog.yaml").read_text(encoding="utf-8"))
+    assert cat["build_id"] == new_bid
+    assert cat["base_columns"] == list(BASE_NUMERIC_COLUMNS)
+    assert set(cat["talib"].keys()) == set(all_column_names())
+    assert set(cat["custom"].keys()) == {"inv_m5", "inv_h1_1h"}
+    assert cat["custom"]["inv_m5"]["tf"] == "5m"
+    assert cat["custom"]["inv_h1_1h"]["tf"] == "1h"
+    assert {"equity", "margin", "leverage", "cash_pnl", "commission", "financing"}.isdisjoint(cat.keys())
+
+    # L1-8: hot-swapping BUILD_ID reflected immediately by build_meta without rebuilding views
+    swapped = "f" * 12
+    bid_path.write_text(swapped, encoding="utf-8")
+    with open_duckdb(train_db, read_only=True) as con_t:
+        assert con_t.execute("SELECT build_id FROM build_meta").fetchall() == [(swapped,)]
+    with open_duckdb(blind_db, read_only=True) as con_b:
+        assert con_b.execute("SELECT build_id FROM build_meta").fetchall() == [(swapped,)]
+
+    # Missing / empty BUILD_ID -> 0 rows; malformed values fail strict fullmatch (no .strip())
+    bid_path.unlink()
+    with open_duckdb(train_db, read_only=True) as con_t:
+        assert con_t.execute("SELECT build_id FROM build_meta").fetchall() == []
+    bid_path.write_text("", encoding="utf-8")
+    with open_duckdb(train_db, read_only=True) as con_t:
+        assert con_t.execute("SELECT build_id FROM build_meta").fetchall() == []
+    for bad_bid in (
+        f"{swapped}\n",
+        f"{swapped}\t",
+        f"{swapped}\r",
+        "A" * 12,
+        "a" * 13,
+        f"{swapped}\n{swapped}",
+    ):
+        bid_path.write_text(bad_bid, encoding="utf-8")
+        with open_duckdb(train_db, read_only=True) as con_t:
+            row = con_t.execute("SELECT build_id FROM build_meta").fetchone()
+            assert row is not None
+            raw_meta = str(row[0])
+            assert re.fullmatch(r"[0-9a-f]{12}", raw_meta) is None, f"unexpected match for {bad_bid!r}"
+
+
+def test_stage2c_build_runs_gate12_only_and_unsampled_inf_location(tmp_path: Path) -> None:
+    from data_layer.build import run_build
+
+    # 1. Gate 3-only violation (constant column nunique <= 8) in custom_features/ MUST pass build
+    _, cfg_c, ws_c, lock_c = _stage2c_build_fixture(tmp_path / "const_ok", extra_2025=False)
+    (ws_c / "custom_features" / "const_g3.md").write_text(
+        _make_stage2b_md(name="const_g3", periods=[], warmup_bars=0), encoding="utf-8"
+    )
+    (ws_c / "custom_features" / "const_g3.py").write_text(
+        _make_stage2b_py(
+            "    return pd.DataFrame({'const_g3': np.full(len(df), 42.0, dtype=np.float64)}, index=df.index)",
+            name="const_g3",
+            periods=[],
+            warmup_bars=0,
+        ),
+        encoding="utf-8",
+    )
+    res_c, code_c = run_build(cfg_c, workspace_root=ws_c, git_hash="a" * 40, requirements_lock_path=lock_c)
+    assert code_c == 0 and res_c.status == "ok", f"expected build to succeed with Gate3-only issue: {res_c}"
+
+    # 2. Gate 1 violation in custom_features/ MUST fail build
+    (ws_c / "custom_features" / "bad_g1.md").write_text(
+        _make_stage2b_md(name="bad_g1", periods=[], warmup_bars=0), encoding="utf-8"
+    )
+    (ws_c / "custom_features" / "bad_g1.py").write_text(
+        _make_stage2b_py(
+            "    return pd.DataFrame({'bad_g1': df['mid_close'].cumsum()}, index=df.index)",
+            name="bad_g1",
+            periods=[],
+            warmup_bars=0,
+        ),
+        encoding="utf-8",
+    )
+    res_g1, code_g1 = run_build(cfg_c, workspace_root=ws_c, git_hash="b" * 40, requirements_lock_path=lock_c)
+    assert code_g1 == 1 and res_g1.status == "error" and "gate_1" in (res_g1.reason or "")
+
+    # 3. Unsampled symbol triggers inf in 2025+ -> build reports feature_name + symbol without 2025+ ts/value
+    _, cfg_i, ws_i, lock_i = _stage2c_build_fixture(
+        tmp_path / "unsamp_inf",
+        symbols=("AAA_USD", "MMM_USD", "ZZZ_USD"),
+        start=f"{TRAIN_START} 00:00:00",
+        n_minutes=120 * 5,
+        extra_2025=False,
+    )
+    # Add 2025+ data ONLY on MMM_USD (middle symbol, not first/most) with extreme price > 100.0
+    t25 = make_raw_1m(
+        symbols=("MMM_USD",),
+        start=f"{BLIND_START} 00:00:00",
+        n_minutes=60,
+        base_price=500.0,
+        seed=777,
+    )
+    _write_table(t25, cfg_i.paths.raw_parquet_dir / "mmm_2025.parquet")
+    (ws_i / "custom_features" / "inf_on_mmm.md").write_text(
+        _make_stage2b_md(name="inf_on_mmm", periods=[], warmup_bars=0), encoding="utf-8"
+    )
+    (ws_i / "custom_features" / "inf_on_mmm.py").write_text(
+        _make_stage2b_py(
+            "    arr = df['mid_close'].to_numpy(dtype=np.float64).copy()\n"
+            "    arr[arr > 100.0] = np.inf\n"
+            "    return pd.DataFrame({'inf_on_mmm': arr}, index=df.index)",
+            name="inf_on_mmm",
+            periods=[],
+            warmup_bars=0,
+        ),
+        encoding="utf-8",
+    )
+    res_inf, code_inf = run_build(cfg_i, workspace_root=ws_i, git_hash="a" * 40, requirements_lock_path=lock_i)
+    assert code_inf == 1 and res_inf.status == "error"
+    assert not (cfg_i.paths.wide_parquet_dir / "BUILD_ID").exists()
+    msg = res_inf.reason or ""
+    assert "inf_on_mmm" in msg and "MMM_USD" in msg
+    assert BLIND_START not in msg and "500.0" not in msg
+
+
+def test_stage2c_cli_check_feature_rejects_workspace_root_and_4_key_json(tmp_path: Path) -> None:
+    import shutil
+
+    from data_layer.config import REPO_ROOT
+
+    # Strictly reject --workspace-root, --par-url, --token on CLI
+    for args in (
+        ["check-feature", "foo", "--workspace-root", str(tmp_path)],
+        ["check-feature", "foo", "--par-url", FAKE_NEW_URL],
+        ["check-feature", "foo", "--token", "secret"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-m", "data_layer.cli", *args],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2
+        assert "objectstorage" not in proc.stderr and "objectstorage" not in proc.stdout
+
+    # Run real CLI check-feature inside a scratch clone + temp 4 dirs
+    scratch = tmp_path / "scratch_cli"
+    subprocess.run(["git", "clone", str(REPO_ROOT), str(scratch)], check=True, capture_output=True)
+    for fname in ("gates.py", "cli.py"):
+        shutil.copy2(REPO_ROOT / "data_layer" / fname, scratch / "data_layer" / fname)
+    cfg_path, cfg, _, _ = _make_stage2b_config(tmp_path / "cli_cf")
+    _write_table(
+        make_raw_1m(symbols=("AUD_USD",), start=f"{TRAIN_START} 00:00:00", n_minutes=300 * 5),
+        cfg.paths.raw_parquet_dir / "aud.parquet",
+    )
+    from data_layer.build import run_build
+
+    res_b, code_b = run_build(cfg, workspace_root=scratch / "strategy_search", git_hash="a" * 40,
+                              requirements_lock_path=scratch / "requirements.lock")
+    assert code_b == 0 and res_b.status == "ok"
+
+    _stage2c_write_draft(
+        scratch / "strategy_search",
+        "cli_ok_feat",
+        "    return pd.DataFrame({'cli_ok_feat': df['mid_close'].rolling(12).mean()}, index=df.index)",
+        periods=[12],
+        warmup_bars=12,
+    )
+    env = os.environ.copy()
+    env["QUANT_CONFIG"] = str(cfg_path)
+    proc_ok = subprocess.run(
+        [sys.executable, "-m", "data_layer.cli", "check-feature", "cli_ok_feat"],
+        cwd=scratch,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, f"stdout={proc_ok.stdout} stderr={proc_ok.stderr}"
+    payload = json.loads(proc_ok.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert set(payload.keys()) == {"status", "feature", "failed_gate", "reason"}
+    assert payload["status"] == "pass" and payload["feature"] == "cli_ok_feat"
+    assert (scratch / "strategy_search" / "custom_features" / "cli_ok_feat.py").is_file()
+    assert not (scratch / "strategy_search" / "_drafts" / "cli_ok_feat.py").exists()
+    assert "objectstorage" not in proc_ok.stdout and "objectstorage" not in proc_ok.stderr
+
+    # Gate 1 failure via CLI -> exit 1, strict 4-key JSON, draft retained, no URL leak
+    _stage2c_write_draft(
+        scratch / "strategy_search",
+        "cli_fail_feat",
+        "    return pd.DataFrame({'cli_fail_feat': df['mid_close'].cumsum()}, index=df.index)",
+        periods=[],
+        warmup_bars=0,
+    )
+    proc_fail = subprocess.run(
+        [sys.executable, "-m", "data_layer.cli", "check-feature", "cli_fail_feat"],
+        cwd=scratch,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_fail.returncode == 1, f"stdout={proc_fail.stdout} stderr={proc_fail.stderr}"
+    fail_payload = json.loads(proc_fail.stdout, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert set(fail_payload.keys()) == {"status", "feature", "failed_gate", "reason"}
+    assert fail_payload["status"] == "fail" and fail_payload["feature"] == "cli_fail_feat"
+    assert fail_payload["failed_gate"] == "gate_1"
+    assert (scratch / "strategy_search" / "_drafts" / "cli_fail_feat.py").is_file()
+    assert not (scratch / "strategy_search" / "custom_features" / "cli_fail_feat.py").exists()
+    assert "objectstorage" not in proc_fail.stdout and "objectstorage" not in proc_fail.stderr
