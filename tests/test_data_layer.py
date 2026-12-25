@@ -902,3 +902,624 @@ def test_aggregate_multi_symbol_independent_trim_sparse_buckets_and_bid_ask(tmp_
         ("USD_JPY", datetime(2020, 6, 5, 0, 0)),
         ("USD_JPY", datetime(2020, 6, 5, 1, 0)),
     ]
+
+
+# =============================================================================
+# Stage 2a: static talib_registry.py
+# =============================================================================
+
+_STAGE2A_EXPECTED_EXCLUDED: frozenset[str] = frozenset(
+    {
+        # Baseline (5)
+        "MAXINDEX",
+        "MININDEX",
+        "MINMAXINDEX",
+        "MAVP",
+        "ZIGZAG",
+        # Running accumulators (9)
+        "AD",
+        "ASI",
+        "CUMSUM",
+        "NVI",
+        "OBV",
+        "PVI",
+        "PVT",
+        "VWAP",
+        "WAD",
+        # +-inf / overflow / giant values (6)
+        "SORTINO",
+        "RVOL",
+        "SHARPE",
+        "COSH",
+        "EXP",
+        "SINH",
+        # Two-input non-single-instrument operators (6)
+        "ADD",
+        "SUB",
+        "MULT",
+        "DIV",
+        "BETA",
+        "CORREL",
+        # Non-decaying trend / Hilbert (6)
+        "HT_DCPERIOD",
+        "HT_DCPHASE",
+        "HT_PHASOR",
+        "HT_SINE",
+        "HT_TRENDLINE",
+        "MAMA",
+        # Slow convergence (1)
+        "KVO",
+    }
+)
+_STAGE2A_YAML_RESERVED: frozenset[str] = frozenset({"on", "off", "yes", "no", "true", "false", "null"})
+_STAGE2A_BASE_COLUMNS: tuple[str, ...] = (
+    "symbol",
+    "ts",
+    "bid_open",
+    "bid_high",
+    "bid_low",
+    "bid_close",
+    "ask_open",
+    "ask_high",
+    "ask_low",
+    "ask_close",
+    "mid_open",
+    "mid_high",
+    "mid_low",
+    "mid_close",
+    "volume",
+)
+_STAGE2A_COL_RE = r"[a-z][a-z0-9_]{0,63}"
+
+
+def _make_stage2a_ohlcv(n: int, *, seed: int = 42, base: float = 1.1, amp: float = 0.004) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    c = np.ascontiguousarray(base + np.cumsum(rng.normal(0.0, amp, n)), dtype=np.float64)
+    c = np.maximum(c, 0.2)
+    prev_c = np.concatenate(([c[0]], c[:-1]))
+    o = np.ascontiguousarray(np.maximum(prev_c + rng.normal(0.0, amp * 0.3, n), 0.2), dtype=np.float64)
+    h = np.ascontiguousarray(np.maximum(o, c) + np.abs(rng.normal(0.0, amp * 0.7, n)), dtype=np.float64)
+    low = np.ascontiguousarray(
+        np.maximum(np.minimum(o, c) - np.abs(rng.normal(0.0, amp * 0.7, n)), 0.05),
+        dtype=np.float64,
+    )
+    v = np.ascontiguousarray(rng.uniform(50.0, 200.0, n), dtype=np.float64)
+    return {"open": o, "high": h, "low": low, "close": c, "real": c, "volume": v}
+
+
+def _make_stage2a_unit_domain(n: int, *, seed: int = 99) -> dict[str, np.ndarray]:
+    """Synthetic series strictly inside [0.4, 0.9] so ACOS/ASIN stay in domain [-1, 1]."""
+    raw = _make_stage2a_ohlcv(n, seed=seed, base=0.7, amp=0.005)
+    out: dict[str, np.ndarray] = {}
+    for k, arr in raw.items():
+        if k == "volume":
+            out[k] = arr
+        else:
+            out[k] = np.ascontiguousarray(np.clip(arr, 0.4, 0.9), dtype=np.float64)
+    return out
+
+
+def _make_stage2a_adversarial_scenarios() -> dict[str, dict[str, np.ndarray]]:
+    walk600 = _make_stage2a_ohlcv(600, seed=101)
+
+    i600 = np.arange(600, dtype=np.float64)
+    cm = np.ascontiguousarray(1.1 + 0.001 * i600, dtype=np.float64)
+    om = np.ascontiguousarray(cm - 0.0005, dtype=np.float64)
+    hm = np.ascontiguousarray(cm + 0.0005, dtype=np.float64)
+    lm = np.ascontiguousarray(om - 0.0005, dtype=np.float64)
+    vm = np.ascontiguousarray(np.full(600, 100.0), dtype=np.float64)
+    mono600 = {"open": om, "high": hm, "low": lm, "close": cm, "real": cm, "volume": vm}
+
+    cf = np.ascontiguousarray(np.full(200, 1.1), dtype=np.float64)
+    vf = np.ascontiguousarray(np.full(200, 100.0), dtype=np.float64)
+    flat200 = {"open": cf, "high": cf, "low": cf, "close": cf, "real": cf, "volume": vf}
+
+    wz = _make_stage2a_ohlcv(200, seed=202)
+    vz = np.ascontiguousarray(np.concatenate((np.zeros(120), np.full(80, 100.0))), dtype=np.float64)
+    zernz200 = {**wz, "volume": vz}
+
+    zerov200 = {
+        **_make_stage2a_ohlcv(200, seed=303),
+        "volume": np.ascontiguousarray(np.zeros(200), dtype=np.float64),
+    }
+
+    ig = np.arange(100, dtype=np.float64)
+    cg = np.ascontiguousarray(1.1 * (1.001**ig), dtype=np.float64)
+    og = np.ascontiguousarray(cg * 0.9999, dtype=np.float64)
+    hg = np.ascontiguousarray(cg * 1.0002, dtype=np.float64)
+    lg = np.ascontiguousarray(og * 0.9998, dtype=np.float64)
+    vg = np.ascontiguousarray(np.full(100, 100.0), dtype=np.float64)
+    geo_up100 = {"open": og, "high": hg, "low": lg, "close": cg, "real": cg, "volume": vg}
+
+    return {
+        "walk600": walk600,
+        "mono600": mono600,
+        "flat200": flat200,
+        "zernz200": zernz200,
+        "zerov200": zerov200,
+        "geo_up100": geo_up100,
+    }
+
+
+def _leading_nan_count(arr: np.ndarray) -> int:
+    finite_idx = np.flatnonzero(~np.isnan(arr))
+    return int(finite_idx[0]) if finite_idx.size else int(arr.shape[0])
+
+
+def _parse_talib_doc_outputs(func_name: str) -> list[str]:
+    import talib
+
+    doc = getattr(talib, func_name).__doc__ or ""
+    lines = [ln.strip() for ln in doc.splitlines() if ln.strip()]
+    outs: list[str] = []
+    in_out = False
+    for ln in lines:
+        if ln.startswith("Outputs:"):
+            in_out = True
+            continue
+        if in_out:
+            outs.append(ln)
+    return outs
+
+
+def test_talib_registry_static_ast_and_no_inf_mask() -> None:
+    import ast
+
+    reg_path = Path(__file__).resolve().parent.parent / "data_layer" / "talib_registry.py"
+    source = reg_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    assert "get_functions" not in source
+    assert "isinf" not in source
+    assert "isfinite" not in source
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            assert not any(
+                (isinstance(kw.value, ast.Name) and kw.arg == "metaclass") for kw in node.keywords
+            )
+            assert node.decorator_list == []
+        if isinstance(node, ast.FunctionDef):
+            assert node.decorator_list == []
+
+
+def test_talib_registry_bidirectional_sets_and_counts() -> None:
+    import talib
+
+    from data_layer.talib_registry import (
+        BASE_COLUMNS,
+        EXCLUDED,
+        TALIB_REGISTRY,
+        all_column_names,
+        iter_entries,
+    )
+
+    assert len(EXCLUDED) == 33
+    assert EXCLUDED == _STAGE2A_EXPECTED_EXCLUDED
+    assert set(TALIB_REGISTRY) & EXCLUDED == set()
+    talib_funcs = set(talib.get_functions())
+    assert talib_funcs - EXCLUDED == set(TALIB_REGISTRY)
+    assert len(TALIB_REGISTRY) == 217
+    assert tuple(BASE_COLUMNS) == _STAGE2A_BASE_COLUMNS
+
+    entries = list(iter_entries())
+    cols = all_column_names()
+    assert len(entries) == 827
+    assert len(cols) == 1027
+    assert len(BASE_COLUMNS) + len(cols) == 1042
+    assert len(BASE_COLUMNS) + 2 * len(cols) == 2069
+
+
+def test_talib_registry_special_groups_and_naming_rules() -> None:
+    import re
+
+    from data_layer.constants import PERIODS as CONST_PERIODS
+    from data_layer.talib_registry import (
+        BASE_COLUMNS,
+        TALIB_REGISTRY,
+        all_column_names,
+        iter_entries,
+    )
+
+    assert tuple(CONST_PERIODS) == (6, 12, 24, 48, 60, 120, 240)
+
+    # MACD 12 groups
+    macd_entries = TALIB_REGISTRY["MACD"]
+    assert len(macd_entries) == 12
+    expected_macd = {
+        (f, s, sig) for f in (6, 12, 24) for s in (12, 24, 48) if f < s for sig in (6, 12)
+    }
+    actual_macd = set()
+    for e in macd_entries:
+        p = dict(e.params)
+        f, s, sig = int(p["fastperiod"]), int(p["slowperiod"]), int(p["signalperiod"])
+        actual_macd.add((f, s, sig))
+        assert [o.column for o in e.outputs] == [
+            f"macd_{f}_{s}_{sig}",
+            f"macd_signal_{f}_{s}_{sig}",
+            f"macd_hist_{f}_{s}_{sig}",
+        ]
+    assert actual_macd == expected_macd
+
+    # STOCH 12 groups
+    stoch_entries = TALIB_REGISTRY["STOCH"]
+    assert len(stoch_entries) == 12
+    expected_stoch = {(fk, sk, sd) for fk in (6, 12, 24) for sk in (6, 12) for sd in (6, 12)}
+    actual_stoch = set()
+    for e in stoch_entries:
+        p = dict(e.params)
+        assert p["slowk_matype"] == 0
+        assert p["slowd_matype"] == 0
+        fk, sk, sd = int(p["fastk_period"]), int(p["slowk_period"]), int(p["slowd_period"])
+        actual_stoch.add((fk, sk, sd))
+        assert [o.column for o in e.outputs] == [
+            f"stoch_k_{fk}_{sk}_{sd}",
+            f"stoch_d_{fk}_{sk}_{sd}",
+        ]
+    assert actual_stoch == expected_stoch
+
+    # ULTOSC 2 groups
+    ult_entries = TALIB_REGISTRY["ULTOSC"]
+    assert len(ult_entries) == 2
+    assert [dict(e.params) for e in ult_entries] == [
+        {"timeperiod1": 6, "timeperiod2": 12, "timeperiod3": 24},
+        {"timeperiod1": 12, "timeperiod2": 24, "timeperiod3": 48},
+    ]
+    assert [[o.column for o in e.outputs] for e in ult_entries] == [
+        ["ultosc_6_12_24"],
+        ["ultosc_12_24_48"],
+    ]
+
+    # Expanded column name hygiene
+    cols = all_column_names()
+    assert len(cols) == len(set(cols))
+    base_set = set(BASE_COLUMNS)
+    for col in cols:
+        assert re.fullmatch(_STAGE2A_COL_RE, col), f"bad column name: {col!r}"
+        assert "." not in col
+        assert not col.endswith("_1h")
+        assert col not in _STAGE2A_YAML_RESERVED
+        assert col not in base_set
+
+    # Representative normalized names (no decimal non-period default params in column names)
+    col_set = set(cols)
+    for expected_name in (
+        "alma_6",
+        "t3_240",
+        "percentile_120",
+        "rsi_12",
+        "sarext",
+        "fractal_up_2_2",
+        "fractal_down_2_2",
+    ):
+        assert expected_name in col_set
+
+    # All non-matype integer params must come from PERIODS (except FRACTAL default 2/2, omitted)
+    for e in iter_entries():
+        for k, v in e.params:
+            if "matype" in k:
+                assert isinstance(v, int)
+            else:
+                assert isinstance(v, int) and v in CONST_PERIODS, f"{e.func} param {k}={v}"
+
+
+def test_talib_registry_multi_output_dispatch_and_errors() -> None:
+    import talib
+
+    from data_layer.talib_registry import TALIB_REGISTRY, compute_entry
+
+    main_data = _make_stage2a_ohlcv(2200, seed=42)
+    mono600 = _make_stage2a_adversarial_scenarios()["mono600"]
+    multi_count = 0
+    for func_name, entries in TALIB_REGISTRY.items():
+        doc_outs = _parse_talib_doc_outputs(func_name)
+        assert len(doc_outs) >= 1
+        if len(doc_outs) > 1:
+            multi_count += 1
+        for entry in entries:
+            assert entry.func == func_name, f"{func_name}: entry.func={entry.func!r} mismatch"
+            assert len(entry.outputs) == len(doc_outs), f"{func_name} output arity mismatch"
+            assert [o.out_index for o in entry.outputs] == list(range(len(doc_outs)))
+            assert [o.output_name for o in entry.outputs] == doc_outs
+            if len(doc_outs) > 1:
+                args = [np.ascontiguousarray(main_data[r], dtype=np.float64) for r in entry.inputs]
+                raw = getattr(talib, entry.func)(*args, **dict(entry.params))
+                assert isinstance(raw, tuple) and len(raw) == len(doc_outs)
+                got = compute_entry(entry, main_data)
+                assert list(got.keys()) == [o.column for o in entry.outputs]
+                arrays: list[np.ndarray] = []
+                for spec in entry.outputs:
+                    expected = np.ascontiguousarray(raw[spec.out_index], dtype=np.float64)
+                    actual = got[spec.column]
+                    assert np.array_equal(actual, expected, equal_nan=True), (
+                        f"{func_name}/{spec.column} mismatch with raw[{spec.out_index}]"
+                    )
+                    arrays.append(actual)
+                assert any(not np.array_equal(arrays[0], arr, equal_nan=True) for arr in arrays[1:]), (
+                    f"{func_name}: multi-output columns are all identical"
+                )
+    assert multi_count == 32
+
+    # Independent semantic checks guarding against swapped column names
+    bb = compute_entry(TALIB_REGISTRY["BBANDS"][0], main_data)
+    bb_fin = ~np.isnan(bb["bbands_upper_6"]) & ~np.isnan(bb["bbands_middle_6"]) & ~np.isnan(bb["bbands_lower_6"])
+    assert bb_fin.any()
+    assert np.all(bb["bbands_upper_6"][bb_fin] >= bb["bbands_middle_6"][bb_fin])
+    assert np.all(bb["bbands_middle_6"][bb_fin] >= bb["bbands_lower_6"][bb_fin])
+    assert np.any(bb["bbands_upper_6"][bb_fin] > bb["bbands_lower_6"][bb_fin])
+
+    dc = compute_entry(TALIB_REGISTRY["DONCHIAN"][0], main_data)
+    dc_fin = (
+        ~np.isnan(dc["donchian_upper_6"])
+        & ~np.isnan(dc["donchian_middle_6"])
+        & ~np.isnan(dc["donchian_lower_6"])
+    )
+    assert dc_fin.any()
+    assert np.all(dc["donchian_upper_6"][dc_fin] >= dc["donchian_middle_6"][dc_fin])
+    assert np.all(dc["donchian_middle_6"][dc_fin] >= dc["donchian_lower_6"][dc_fin])
+    assert np.any(dc["donchian_upper_6"][dc_fin] > dc["donchian_lower_6"][dc_fin])
+
+    mm = compute_entry(TALIB_REGISTRY["MINMAX"][0], main_data)
+    mm_fin = ~np.isnan(mm["minmax_min_6"]) & ~np.isnan(mm["minmax_max_6"])
+    assert mm_fin.any()
+    assert np.all(mm["minmax_max_6"][mm_fin] >= mm["minmax_min_6"][mm_fin])
+    assert np.any(mm["minmax_max_6"][mm_fin] > mm["minmax_min_6"][mm_fin])
+
+    eri = compute_entry(TALIB_REGISTRY["ERI"][0], main_data)
+    eri_fin = ~np.isnan(eri["eri_bull_6"]) & ~np.isnan(eri["eri_bear_6"])
+    assert eri_fin.any()
+    assert np.all(eri["eri_bull_6"][eri_fin] >= eri["eri_bear_6"][eri_fin])
+    assert np.any(eri["eri_bull_6"][eri_fin] > eri["eri_bear_6"][eri_fin])
+
+    macd_entry = next(
+        e
+        for e in TALIB_REGISTRY["MACD"]
+        if dict(e.params) == {"fastperiod": 12, "slowperiod": 24, "signalperiod": 12}
+    )
+    mc = compute_entry(macd_entry, main_data)
+    mc_fin = (
+        ~np.isnan(mc["macd_12_24_12"])
+        & ~np.isnan(mc["macd_signal_12_24_12"])
+        & ~np.isnan(mc["macd_hist_12_24_12"])
+    )
+    assert mc_fin.any()
+    assert np.allclose(
+        mc["macd_hist_12_24_12"][mc_fin],
+        mc["macd_12_24_12"][mc_fin] - mc["macd_signal_12_24_12"][mc_fin],
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    ar = compute_entry(TALIB_REGISTRY["AROON"][0], mono600)
+    assert ar["aroon_up_6"][-1] == 100.0
+    assert ar["aroon_down_6"][-1] == 0.0
+
+    st = compute_entry(TALIB_REGISTRY["SUPERTREND"][0], mono600)
+    assert st["supertrend_trend_6"][-1] == 1.0
+    assert st["supertrend_6"][-1] < mono600["close"][-1]
+
+    vx = compute_entry(TALIB_REGISTRY["VORTEX"][0], mono600)
+    assert vx["vortex_plus_6"][-1] > vx["vortex_minus_6"][-1]
+
+    # compute_entry rejects missing input key
+    with pytest.raises(KeyError, match="close"):
+        compute_entry(TALIB_REGISTRY["ATR"][0], {"high": np.ones(10), "low": np.ones(10)})
+
+
+def test_talib_registry_hints_and_catalog_map() -> None:
+    from data_layer.talib_registry import all_column_names, catalog_talib_map
+
+    cmap = catalog_talib_map()
+    assert list(cmap.keys()) == all_column_names()
+    for _col, meta in cmap.items():
+        assert meta["tf"] == "5m|1h"
+        assert isinstance(meta["warmup_bars"], int) and meta["warmup_bars"] >= 0
+        if "hint" in meta:
+            assert isinstance(meta["hint"], str) and meta["hint"].strip() != ""
+
+    for col in cmap:
+        if col.startswith(("roc_", "willr_", "max_", "min_", "mom_", "atr_", "mfi_", "stoch_", "fractal_")):
+            assert "hint" in cmap[col] and cmap[col]["hint"], f"missing hint for {col}"
+    for col in ("trange", "ema_240", "adx_120", "sarext", "acos", "asin"):
+        assert "hint" in cmap[col] and cmap[col]["hint"], f"missing hint for {col}"
+
+    assert "neg" in str(cmap["sarext"]["hint"]).lower() and "short" in str(cmap["sarext"]["hint"]).lower()
+    for trig in ("acos", "asin"):
+        h = str(cmap[trig]["hint"])
+        assert "[-1, 1]" in h
+    for frac in ("fractal_up_2_2", "fractal_down_2_2"):
+        h = str(cmap[frac]["hint"])
+        assert "0.0" in h and "100.0" in h and "+-1" in h
+
+
+def test_talib_registry_warmup_bars_ge_measured_lookback() -> None:
+    from data_layer.talib_registry import TALIB_REGISTRY, compute_entry, iter_entries
+
+    main_data = _make_stage2a_ohlcv(2200, seed=42)
+    unit_data = _make_stage2a_unit_domain(2200, seed=99)
+
+    t3_240 = next(e for e in TALIB_REGISTRY["T3"] if dict(e.params)["timeperiod"] == 240)
+    assert t3_240.warmup_bars >= 1434
+
+    # Verify ACOS/ASIN out-of-domain (constant 1.10 > 1.0) indeed produces all NaN
+    oob_data = {k: np.full(20, 1.10, dtype=np.float64) for k in ("open", "high", "low", "close", "real", "volume")}
+    for trig in ("ACOS", "ASIN"):
+        out_oob = compute_entry(TALIB_REGISTRY[trig][0], oob_data)
+        for arr in out_oob.values():
+            assert np.isnan(arr).all()
+
+    for entry in iter_entries():
+        data = unit_data if entry.func in ("ACOS", "ASIN") else main_data
+        out = compute_entry(entry, data)
+        for col, arr in out.items():
+            assert arr.dtype == np.float64, f"{col} dtype={arr.dtype}"
+            assert arr.flags["C_CONTIGUOUS"]
+            assert not np.isinf(arr).any(), f"{col} produced +/-inf"
+            assert np.isfinite(arr).any(), f"{col} had zero finite values (n_fin == 0)"
+            lb = _leading_nan_count(arr)
+            assert lb < 2200, f"{col} had zero non-NaN values"
+            assert entry.warmup_bars >= lb, f"{entry.func}/{col}: warmup_bars={entry.warmup_bars} < lookback={lb}"
+
+
+def test_talib_registry_all_entries_causal_truncation_and_future_perturbation() -> None:
+    from data_layer.talib_registry import compute_entry, iter_entries
+
+    main_data = _make_stage2a_ohlcv(2200, seed=42)
+    unit_data = _make_stage2a_unit_domain(2200, seed=99)
+    cut = 1700
+
+    main_trunc = {k: np.ascontiguousarray(v[:cut], dtype=np.float64) for k, v in main_data.items()}
+    main_pert = {
+        k: np.ascontiguousarray(np.where(np.arange(len(v)) >= cut, v * 10.0, v), dtype=np.float64)
+        for k, v in main_data.items()
+    }
+    unit_trunc = {k: np.ascontiguousarray(v[:cut], dtype=np.float64) for k, v in unit_data.items()}
+    unit_pert = {
+        k: np.ascontiguousarray(np.where(np.arange(len(v)) >= cut, v * 10.0, v), dtype=np.float64)
+        for k, v in unit_data.items()
+    }
+
+    for entry in iter_entries():
+        if entry.func in ("ACOS", "ASIN"):
+            d_full, d_trunc, d_pert = unit_data, unit_trunc, unit_pert
+        else:
+            d_full, d_trunc, d_pert = main_data, main_trunc, main_pert
+
+        out_full = compute_entry(entry, d_full)
+        out_trunc = compute_entry(entry, d_trunc)
+        out_pert = compute_entry(entry, d_pert)
+
+        for o in entry.outputs:
+            col = o.column
+            a = out_full[col][:cut]
+            b = out_trunc[col]
+            c = out_pert[col][:cut]
+            mask_a = np.isnan(a)
+            assert np.array_equal(mask_a, np.isnan(b)), f"{col} truncation NaN mask mismatch"
+            assert np.array_equal(mask_a, np.isnan(c)), f"{col} perturbation NaN mask mismatch"
+            fin = ~mask_a
+            n_fin = int(np.count_nonzero(fin))
+            assert n_fin > 0, f"{col} causal check had n_fin == 0"
+            assert float(np.max(np.abs(a[fin] - b[fin]))) == 0.0, f"{col} truncation delta != 0"
+            assert float(np.max(np.abs(a[fin] - c[fin]))) == 0.0, f"{col} future x10 delta != 0"
+
+
+def test_talib_registry_six_adversarial_scenarios_zero_inf_float64() -> None:
+    from data_layer.talib_registry import compute_entry, iter_entries
+
+    scenarios = _make_stage2a_adversarial_scenarios()
+    scenarios["walk2200"] = _make_stage2a_ohlcv(2200, seed=404)
+    cf_long = np.ascontiguousarray(np.full(1600, 1.1), dtype=np.float64)
+    vf_long = np.ascontiguousarray(np.full(1600, 100.0), dtype=np.float64)
+    scenarios["flat1600"] = {
+        "open": cf_long,
+        "high": cf_long,
+        "low": cf_long,
+        "close": cf_long,
+        "real": cf_long,
+        "volume": vf_long,
+    }
+    wz_long = _make_stage2a_ohlcv(1600, seed=505)
+    scenarios["zerov1600"] = {**wz_long, "volume": np.ascontiguousarray(np.zeros(1600), dtype=np.float64)}
+    scenarios["unit_walk2200"] = _make_stage2a_unit_domain(2200, seed=606)
+    scenarios["high_price_600"] = _make_stage2a_ohlcv(600, seed=707, base=50000.0, amp=200.0)
+
+    for sname, sdata in scenarios.items():
+        for entry in iter_entries():
+            out = compute_entry(entry, sdata)
+            for col, arr in out.items():
+                assert arr.dtype == np.float64, f"{sname}/{col} dtype={arr.dtype}"
+                assert arr.flags["C_CONTIGUOUS"], f"{sname}/{col} not contiguous"
+                assert not np.isinf(arr).any(), f"{sname}/{col} produced +/-inf"
+                if sname == "walk2200" and entry.func not in ("ACOS", "ASIN"):
+                    assert np.isfinite(arr).any(), f"{sname}/{col} had zero finite values"
+                if sname == "unit_walk2200" and entry.func in ("ACOS", "ASIN"):
+                    assert np.isfinite(arr).any(), f"{sname}/{col} had zero finite values"
+
+
+def test_talib_registry_fractal_triggers_nonzero_100() -> None:
+    from data_layer.talib_registry import TALIB_REGISTRY, compute_entry
+
+    data = _make_stage2a_ohlcv(2200, seed=42)
+    out = compute_entry(TALIB_REGISTRY["FRACTAL"][0], data)
+    assert set(out.keys()) == {"fractal_up_2_2", "fractal_down_2_2"}
+    for col in ("fractal_up_2_2", "fractal_down_2_2"):
+        arr = out[col]
+        assert arr.dtype == np.float64
+        uniq = set(np.unique(arr).tolist())
+        assert uniq <= {0.0, 100.0}
+        assert np.count_nonzero(arr == 100.0) > 0, f"{col} never triggered 100.0"
+
+    # Hand-crafted 5-bar golden slices (strict pivot at index 2 reported causally at index 4)
+    peak_out = compute_entry(
+        TALIB_REGISTRY["FRACTAL"][0],
+        {
+            "high": np.array([1.0, 2.0, 5.0, 2.0, 1.0], dtype=np.float64),
+            "low": np.array([0.5, 0.5, 0.5, 0.5, 0.5], dtype=np.float64),
+        },
+    )
+    assert np.array_equal(peak_out["fractal_up_2_2"], np.array([0.0, 0.0, 0.0, 0.0, 100.0]))
+    assert np.array_equal(peak_out["fractal_down_2_2"], np.array([0.0, 0.0, 0.0, 0.0, 0.0]))
+
+    trough_out = compute_entry(
+        TALIB_REGISTRY["FRACTAL"][0],
+        {
+            "high": np.array([5.0, 5.0, 5.0, 5.0, 5.0], dtype=np.float64),
+            "low": np.array([4.0, 3.0, 1.0, 3.0, 4.0], dtype=np.float64),
+        },
+    )
+    assert np.array_equal(trough_out["fractal_up_2_2"], np.array([0.0, 0.0, 0.0, 0.0, 0.0]))
+    assert np.array_equal(trough_out["fractal_down_2_2"], np.array([0.0, 0.0, 0.0, 0.0, 100.0]))
+
+
+def test_compute_entry_noncontiguous_int64_and_dispatch_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import talib
+
+    from data_layer.talib_registry import TALIB_REGISTRY, OutputSpec, RegistryEntry, compute_entry
+
+    # int64 inputs are converted cleanly to contiguous float64 before calling TA-Lib
+    int_prices = np.array([10, 12, 11, 13, 15, 14, 16, 18, 17, 19], dtype=np.int64)
+    sma_entry = TALIB_REGISTRY["SMA"][0]
+    sma_out = compute_entry(sma_entry, {"real": int_prices})["sma_6"]
+    sma_ref = np.ascontiguousarray(talib.SMA(int_prices.astype(np.float64), timeperiod=6), dtype=np.float64)
+    assert sma_out.dtype == np.float64 and sma_out.flags["C_CONTIGUOUS"]
+    assert np.array_equal(sma_out, sma_ref, equal_nan=True)
+
+    # Strided non-contiguous views are converted cleanly to contiguous float64
+    base = _make_stage2a_ohlcv(120, seed=12)
+    strided_real = base["real"][::2]
+    assert not strided_real.flags["C_CONTIGUOUS"]
+    macd_entry = TALIB_REGISTRY["MACD"][0]
+    macd_out = compute_entry(macd_entry, {"real": strided_real})
+    macd_raw = talib.MACD(
+        np.ascontiguousarray(strided_real, dtype=np.float64), **dict(macd_entry.params)
+    )
+    for spec in macd_entry.outputs:
+        arr = macd_out[spec.column]
+        assert arr.dtype == np.float64 and arr.flags["C_CONTIGUOUS"]
+        assert np.array_equal(
+            arr, np.ascontiguousarray(macd_raw[spec.out_index], dtype=np.float64), equal_nan=True
+        )
+
+    # Error guards on invalid output arity / index
+    dummy_in = {"real": np.ones(10, dtype=np.float64)}
+    bad_single_idx = RegistryEntry("SMA", (("timeperiod", 6),), ("real",), (OutputSpec(1, "real", "x"),), 5)
+    with pytest.raises(ValueError, match="invalid single output index"):
+        compute_entry(bad_single_idx, dummy_in)
+
+    bad_multi_idx = RegistryEntry(
+        "MACD",
+        (("fastperiod", 6), ("slowperiod", 12), ("signalperiod", 6)),
+        ("real",),
+        (OutputSpec(0, "macd", "a"), OutputSpec(2, "macdsignal", "b")),
+        16,
+    )
+    monkeypatch.setattr(talib, "MACD", lambda *_a, **_kw: (np.ones(10), np.ones(10)))
+    with pytest.raises(ValueError, match="output index 2 out of range"):
+        compute_entry(bad_multi_idx, dummy_in)
+
+    monkeypatch.setattr(talib, "MACD", lambda *_a, **_kw: np.ones(10))
+    with pytest.raises(ValueError, match="expected 3 outputs, got single"):
+        compute_entry(macd_entry, dummy_in)
+
+    monkeypatch.setattr(talib, "SMA", lambda *_a, **_kw: (np.ones(10), np.ones(10)))
+    with pytest.raises(ValueError, match="expected single ndarray output, got tuple of 2"):
+        compute_entry(sma_entry, dummy_in)
