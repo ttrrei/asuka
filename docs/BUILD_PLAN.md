@@ -1,8 +1,8 @@
 # 开工步骤与项目骨架（`BUILD_PLAN.md`）
 
-> **版本**：v2.5.4（2026-12-23，合入实测库行为备忘、TA-Lib 0.8.4 33 项排除签字与 A2b 冻结规则、DuckDB 2.0.1 `build_meta` 修正、`ASOF ORDER BY m.ts`、`memory_limit='24GB'`/`snappy`/禁小数点列名、`AUDIT_REPLY_03/04/05` 全 21 品种压测闭环与 Stage 2a 因果/0 inf 硬测）
+> **版本**：v2.5.5（2026-12-23，合入实测库行为备忘、TA-Lib 0.8.4 33 项排除签字与 A2b 冻结规则、DuckDB 2.0.1 `build_meta` 修正、`ASOF ORDER BY m.ts`、`memory_limit='24GB'`/`snappy`/禁小数点列名、`AUDIT_REPLY_03/04/05` 全 21 品种压测闭环与 Stage 2a 因果/0 inf 硬测）
 >
-> **基准规范**：`docs/DECISIONS.md` (v2.5.4)、`docs/INTERFACES.md` (v2.5.4)（**冻结唯一规范，本文件不改动它们**；若有冲突以两份契约为准）。`docs/BUILD_PLAN.md`、`docs/LAYER_ACCEPTANCE.md`、`docs/CHANGELOG_*`（可选）属施工/验收/升级文档，三层封板（`layer3-v1.0`）后归档。
+> **基准规范**：`docs/DECISIONS.md` (v2.5.5)、`docs/INTERFACES.md` (v2.5.5)（**冻结唯一规范，本文件不改动它们**；若有冲突以两份契约为准）。`docs/BUILD_PLAN.md`、`docs/LAYER_ACCEPTANCE.md`、`docs/CHANGELOG_*`（可选）属施工/验收/升级文档，三层封板（`layer3-v1.0`）后归档。
 >
 > **每层独立封板**：每层收尾按 `docs/LAYER_ACCEPTANCE.md` 做一次干净会话黑盒验收并打 tag（`layer1-v1.0` / `layer2-v1.0` / `layer3-v1.0`）；后续重构下一层时，上一层保持只读复用。
 
@@ -19,8 +19,8 @@ quant_platform/
 ├── requirements.lock                  # Stage -1 产出（仅运行时精确锁，禁 tulipy/pandas-ta-classic/truststore/dev/file:///-e）
 ├── README.md                          # 极简启动与常用命令速查（单语言）
 ├── docs/
-│   ├── DECISIONS.md                   # v2.5.4 永久规范
-│   ├── INTERFACES.md                  # v2.5.4 永久契约
+│   ├── DECISIONS.md                   # v2.5.5 永久规范
+│   ├── INTERFACES.md                  # v2.5.5 永久契约
 │   ├── CHANGELOG_*.md                 # 可选升级归档（无则略）
 │   ├── BUILD_PLAN.md                  # 本文档（完工归档）
 │   └── LAYER_ACCEPTANCE.md            # 三层独立封板验收卡（完工归档）
@@ -223,18 +223,19 @@ strategy_search/catalog.yaml
 - **要点**：
   - **Gate 1**：`≤120 行` 单一 `ast.NodeVisitor` + 并列 `≤10 行` 源码/注释文本预扫描（合计 `≤130 行`，拦 `blind`/`--dump-trades`）；节点 `≤300`；黑名单同步封禁 `INTERFACES.md §二.3` 排除的 TA-Lib 函数、`cumsum`/`cumprod`/`cummax`/`cummin`/`expanding`/`resample`/`groupby`/`asfreq`/`aggregate`/`random`/`default_rng`/`RandomState`/`seed`/`time`/`now`/`today`/`uuid` 及 `memmap`/`DataSource`/`npyio`（不误禁 `frombuffer`）；`shift`/`diff`/`pct_change`/`rolling` 同时检查位置参数与关键字参数。**Gate 2**：`ewm` 必传 `span=<PERIODS>` 且 `adjust=False`；`name`/`outputs` 满足 `[a-z][a-z0-9_]{0,63}` 且禁 PyYAML 保留词；`depends_on` 禁含 `ts`。
   - **`features.py` 逐 symbol 内存循环（不产生 `wide_5m.parquet` / `wide_1h.parquet`）**：① 算该 symbol `5m` 基础+特征帧（TA-Lib 输入强转连续 `np.float64`）；② 算该 symbol `1h` 基础+特征帧并**直接写入 `features_1h.parquet` 的 `ParquetWriter`**；③ Python 在内存中取 `1h` 特征列拼显式 **`col AS col_1h`**（禁 `COLUMNS(c -> ...)`、**严禁读尚未 `close` 的 `features_1h.parquet`**）；④ 逐标的内存 `ASOF LEFT JOIN`（**SQL 末尾强制 `ORDER BY m.ts`**，防 DuckDB 2.0.1 打乱左表行序），**必须逐列 `pa.array(arr, type=pa.float64(), mask=np.isnan(arr))`**（严禁掩码 `inf`！禁只用 `from_pandas=True`；pandas 3 `str` 列对齐 Arrow schema）按 **`snappy`（默认）**、`row_group_size` 32k–64k 写入 `features_5m.parquet`；⑤ 显式 `del` + `gc.collect()` 释放该 symbol 内存。
-  - **`build.py` 固定执行序**：
-    1. 获取 `fcntl.flock(LOCK_EX | LOCK_NB)`（`wide_parquet_dir/build.lock`，持锁禁 `fork`）；
+  - **`build.py` 固定执行序（重建完成并校验通过前不删除历史产物）**：
+    1. **预检阶段**：获取 `fcntl.flock(LOCK_EX | LOCK_NB)`（`wide_parquet_dir/build.lock`，持锁禁 `fork`）；校验 `config`/symlink；
     2. `git status --porcelain data_layer` 干净 + `git rev-parse HEAD:data_layer`（**均显式 `cwd=repo_root`**；单测注入 `git_hash`）；
-    3. **廉价 `raw_validate` 全品种前置**（快速失败，汇总 `volume` `warnings` 与每品种逻辑指纹 `(symbol, rows, min_ts, max_ts)`）；
-    4. **删除旧 `train.duckdb`、`catalog.yaml`、`BUILD_ID`**（绝不删、绝不写打开已有 `blind.duckdb`）；
-    5. 逐标的 `aggregate` + `features` + 内存 `ASOF`（进度/耗时/行数/RSS 走 `stderr`）；断言 `symbols(raw_1m) == symbols(features_5m) == symbols(features_1h)` 与全表 `0 inf`（`custom_features/` 新列失败时精确报 **`feature_name + symbol`**，禁回显真实 2025+ 值/ts）；
-    6. 计算 `build_id`（5 要素：raw 逻辑指纹 ‖ git tree hash ‖ talib Python+防御式 C 版本 ‖ `requirements.lock` sha256 ‖ custom `.md/.py` 流式哈希）；
-    7. **删除并重建 `train.duckdb`**；**仅在 `blind.duckdb` 不存在时创建其视图**（分支 A）；两库视图均 `SELECT * FROM read_parquet(...) WHERE ...` 与 `build_meta`（按 `INTERFACES.md §二.1` DuckDB 2.0.1 写法：`AS t` + `glob()` + `AND trim(t.content) <> ''`）；
-    8. 写 `catalog.yaml`（含 `git_tree`/`talib_version`/`raw_fingerprint_sha256`/`requirements_lock_sha256` + 13 基础列 + `talib` 键集 + `custom` 键集 + `hint`）；
-    9. **最后一步写入 `BUILD_ID`**（12 位小写 hex，**无尾部 `\n`**；此前任何失败均确保 `BUILD_ID` 不存在）。
+    3. **廉价 `raw_validate` 全品种前置 + 非空校验**（**空 `raw_parquet_dir`，即 0 文件或 0 品种，必须报错拒跑**；快速失败，汇总 `volume` `warnings` 与每品种逻辑指纹 `(symbol, rows, min_ts, max_ts)`）；对 `custom_features/` 重跑 Gate 1/2；
+    4. **构写 `.tmp` 阶段**：逐标的 `aggregate` + `features` + 内存 `ASOF`，先写同目录 `features_5m.parquet.tmp` / `features_1h.parquet.tmp`（进度/耗时/行数/RSS 走 `stderr`）；断言 `symbols(raw_1m) == symbols(features_5m) == symbols(features_1h)` 与全表 `0 inf`（`custom_features/` 新列失败时精确报 **`feature_name + symbol`**，禁回显真实 2025+ 值/ts）；
+    5. 计算 `build_id`（5 要素：raw 逻辑指纹 ‖ git tree hash ‖ talib Python+防御式 C 版本 ‖ `requirements.lock` sha256 ‖ custom `.md/.py` 流式哈希）；*（第 1–5 步任一失败时，删除 `.tmp` 并保留原有一致的宽表、`train.duckdb`、`catalog.yaml` 与 `BUILD_ID`。）*
+    6. **提交阶段**：校验通过后，先删 `BUILD_ID`；
+    7. 通过 `os.replace` 分别替换 `features_5m.parquet`、`features_1h.parquet`；
+    8. **重建 `train.duckdb`**；**仅在 `blind.duckdb` 不存在时创建其视图**（分支 A，常规 `build` 不删除且不写打开）；两库视图均 `SELECT * FROM read_parquet(...) WHERE ...` 与 `build_meta`（按 `INTERFACES.md §二.1` DuckDB 2.0.1 写法：`AS t` + `glob()` + `AND trim(t.content) <> ''`）；
+    9. 写 `catalog.yaml`（含 `git_tree`/`talib_version`/`raw_fingerprint_sha256`/`requirements_lock_sha256` + 13 基础列 + `talib` 键集 + `custom` 键集 + `hint`）；
+    10. **最后一步写入新 `BUILD_ID`**（12 位小写 hex，**无尾部 `\n`**；进入提交阶段后任何失败均确保 `BUILD_ID` 不存在）。
   - **`cli.py`**：薄壳 argparse（**自定义 `error()`/`exit()` 脱敏 stderr**，不改写全局 `sys.stderr`），stdout 严格 **6 键 JSON**（`status`/`build_id`/`catalog_path`/`stage`/`warnings`/`reason`；catalog/BUILD_ID 失败取 `stage: "view"` 或 `null`），`allow_nan=False`。
-- **验收判据（纯夹具段，全绿后 `git commit`）**：Gate 1 ~20 条红例（含 `blind` 注释、`from numpy import empty as e`、`memmap`、`talib.MAXINDEX`、`cumsum`、`resample('1h').last()`、`shift(periods=-1)`、`ewm(span=24, adjust=True)`、`0x1f`/`on`）与 Gate 2 全红例；`ASOF` epoch 探针 vs 暴力 oracle 对拍（未闭合不可见、精确边界、`features_5m` 无 1h 基础列、`features_1h` 无后缀）；`tmp_path` 验 `NaN`→SQL `NULL`（`pyarrow null_count > 0`、`WHERE rsi_12 IS NULL` 返 `TRUE`、`>0` 不误命中、`inf` 仍阻断）；**git 非仓库 cwd 下指纹测试**；`features_5m` 含 `ts < TRAIN_START` 且 `train` 首根 `ema_240`/`adx_120_1h` 非 NULL；**早/晚失败态测试**（注入失败后 **`BUILD_ID` 均不存在**，不强求 `train.duckdb` 不存在，已写出部分产物保留）；`build_id` 连续两次相同 / 修改指纹 5 要素之一（含 `requirements.lock` sha256）必变 / 脏或无提交 git 必拦；双 `build` `flock`；跨层丢标的；2025+ 不回显值；`--par-url`/`--token` exit 2 且 stderr 不含 `objectstorage`。
+- **验收判据（纯夹具段，全绿后 `git commit`）**：Gate 1 ~20 条红例（含 `blind` 注释、`from numpy import empty as e`、`memmap`、`talib.MAXINDEX`、`cumsum`、`resample('1h').last()`、`shift(periods=-1)`、`ewm(span=24, adjust=True)`、`0x1f`/`on`）与 Gate 2 全红例；`ASOF` epoch 探针 vs 暴力 oracle 对拍（未闭合不可见、精确边界、`features_5m` 无 1h 基础列、`features_1h` 无后缀）；`tmp_path` 验 `NaN`→SQL `NULL`（`pyarrow null_count > 0`、`WHERE rsi_12 IS NULL` 返 `TRUE`、`>0` 不误命中、`inf` 仍阻断）；**git 非仓库 cwd 下指纹测试**；`features_5m` 含 `ts < TRAIN_START` 且 `train` 首根 `ema_240`/`adx_120_1h` 非 NULL；**早/晚失败态测试**（预检及构写 `.tmp` 阶段失败删 `.tmp` 且保留原有一致三件套；提交阶段失败 **`BUILD_ID` 不存在**，已替换/保留完整宽表不截断）；`build_id` 连续两次相同 / 修改指纹 5 要素之一（含 `requirements.lock` sha256）必变 / 脏或无提交 git 必拦；双 `build` `flock`；跨层丢标的；2025+ 不回显值；`--par-url`/`--token` exit 2 且 stderr 不含 `objectstorage`。
 - **Stage 2b 实物核验（scratch clone 先做本地 WIP commit + 临时四目录，2 品种合成夹具）**：打印 ① `cli.py build` 原始 6 键 JSON 与 `repr(Path('.../BUILD_ID').read_text())`（无尾 `\n`）；② `pyarrow` schema（`double` + `timestamp[us]`）与 `null_count > 0`；③ `train.duckdb` 预热期 `IS NULL = TRUE` 计数及 **`00:50 / 00:55 / 01:00` 跨整点 ASOF 3 行样例**（核对：**`00:50` 看 `23:00` 或 `NULL`；`00:55`、`01:00` 同看 `00:00`**）。
 
 ---

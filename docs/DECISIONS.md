@@ -1,6 +1,6 @@
 # 系统架构与工程决策清单（含 Negative List）
 
-> **状态**：v2.5.4 正式封板（基于 v2.5.1–v2.5.3 合入 TA-Lib 0.8.4 / DuckDB 2.0.1 / pandas 3.1.2 / pyarrow 27 / PyYAML 6.0.5 / mypy 2.5.0 实测修正、排除表 33 项签字与全 21 品种压测收口）
+> **状态**：v2.5.5 正式封板（基于 v2.5.1–v2.5.3 合入 TA-Lib 0.8.4 / DuckDB 2.0.1 / pandas 3.1.2 / pyarrow 27 / PyYAML 6.0.5 / mypy 2.5.0 实测修正、排除表 33 项签字与全 21 品种压测收口）
 >
 > **下一步**：按「单 Repo 骨架 + `.gitignore` + `tests/conftest.py` / `test_boundaries.py` → `data_layer/` → `backtest_engine/` → `strategy_search/`」顺序开工编码
 >
@@ -97,7 +97,7 @@
 
 ### 4. 自定义与临时特征接口（`md to py`，走 OCI）
 
-* **草稿区防死锁流程与撤回逃生通道**：AI 只能写入 `strategy_search/_drafts/`；`check-feature` 校验通过全部 4 道门禁后自动移入不可变的 `strategy_search/custom_features/`（同名拒绝，symlink 拒绝）。**唯一撤回通道**：若某已入库特征在全量 `build` 时于未抽样标的上触发 `0 inf` 失败，须**人工显式签字**后删除该问题 `.md/.py`、重跑 `build` 更新 `catalog.yaml`，并记入 Git tag message。
+* **草稿区防死锁流程与撤回逃生通道**：AI 只能写入 `strategy_search/_drafts/`；`check-feature` 校验通过全部 4 道门禁后自动移入不可变的 `strategy_search/custom_features/`（同名拒绝，symlink 拒绝）。**唯一撤回通道**：若某已入库特征在全量 `build` 时于未抽样标的上触发 `0 inf` 失败、运行时异常、或全量产物全 `NULL`/退化，须**人工显式签字**后删除该问题 `.md/.py`、重跑 `build` 更新 `catalog.yaml`，并记入 Git tag message。
 
 * **`META` + 纯向量化单函数契约**：`.py` 只暴露 `META`（6 键：`name`/`timeframe`/`periods`/`depends_on`/`outputs`/`warmup_bars`）与纯函数 `compute(df)`；`.md` 头部 \`\`\`yaml 围栏块（6 键 + `degenerate_fill` 含非空 `note`）同名 6 键与 `META` 严格相等。
 
@@ -105,7 +105,7 @@
 
 ### 5. 全量构建、并发锁、`build_id` 与预合并校验
 
-* **`build` 全程加内核级 `fcntl.flock` 非阻塞排他锁（`LOCK_EX | LOCK_NB`）**（禁 PID 文件锁；持锁期间禁 `fork`）。开始时先删旧 `train.duckdb`、旧 `catalog.yaml` 与 `BUILD_ID`；**仅在全部阶段成功后再将 `BUILD_ID` 作为最后一步写入**；报错直接中断，修好后重新全量运行。
+* **`build` 全程加内核级 `fcntl.flock` 非阻塞排他锁（`LOCK_EX | LOCK_NB`）**（禁 PID 文件锁；持锁期间禁 `fork`）。**重建完成并校验通过前不删除历史产物**：预检及构写 `.tmp` 阶段（lock/git/config/symlink/raw_validate/非空校验/Gate 1-2/写 `.tmp`/跨层标的一致性/计算 `build_id`）失败时，删除 `.tmp` 并保留原有一致的宽表、`train.duckdb`、`catalog.yaml` 与 `BUILD_ID`；校验通过进入提交阶段后，先删 `BUILD_ID`，再 `os.replace` 替换两个 Parquet、重建 `train.duckdb`、写 `catalog.yaml`，最后写新 `BUILD_ID`（此阶段失败确保 `BUILD_ID` 不存在）；`blind.duckdb` 仍遵循分支 A（仅首次不存在时创建，常规 `build` 不删除且不写打开）。报错直接中断，修好后重新全量运行。
 
 * **`build_id` 自动哈希（5 要素）**：`SHA-256(raw 逻辑指纹[按 symbol 排序的 (symbol, rows, min_ts, max_ts)] ‖ git rev-parse HEAD:data_layer（显式 cwd=repo_root）‖ TA-Lib Python 与防御式 C 库版本 ‖ requirements.lock sha256 ‖ 自定义 .md/.py 文件流式哈希)` 取十六进制前 12 位。*(注：逻辑指纹与 Parquet 压缩/切分无关，代价值不检出“同行数同范围的价格微调”，依托不可变 raw 归档保障。)* 计算前执行 `git status --porcelain data_layer`（`cwd=repo_root`），有未提交改动或无提交立即报错（**免重审白名单只免审计、不免重建**：`data_layer/` 任何字节变动均会改变 `BUILD_ID`）。
 
@@ -123,7 +123,7 @@
 
   3. **沙箱数值健壮性检查**：标准库 `subprocess.run(timeout=...)` + 单线程 BLAS 环境变量 + `MALLOC_ARENA_MAX=2` + 有效 `RLIMIT_AS = min(target, hard_limit)`（默认目标 `>= 1024MB`，不开 `-W error`），`numpy.load(..., allow_pickle=False)` 只读传数；**双标的采样**：在 `train` 视图（`>= '2020-07-01'` 且 `< '2025-01-01'`）内取「字母序首标的 + 有效 train bar 最多的标的」（去重；仅单标的夹具时退化为 1 个），自各自 `depends_on` **首次全部非 `NULL` 行**起取至多 `5000` 根有效 bar（不足取全部；若 **`int(n * 0.3) <= warmup_bars`** 则报 `failed_gate: "insufficient_sample"` 拒跑）；检索引对齐、全 `float64`（禁 `bool`）、`0 inf`、`warmup_bars` 后 `0 NaN`、每列 `nunique > 8`（同时验证预热期 `NaN` 满足 SQL `NULL` 掩码约定）。
 
-  4. **确定性因果性自检**：同一受限子进程内固定切点 `[max(1, warmup_bars // 2), int(n*0.3), int(n*0.6), int(n*0.9)]` 去重，执行 `default_rng(20250101)` 小扰动、`× 10.0` 大扰动、`cut > warmup_bars` 截断对比；三者均须断言**有限重叠行数 `> 0`**（严禁空集默认 `0` 误过）、`NaN` 掩码完全一致且重叠有限行 `max|Δ| == 0`。
+  4. **确定性因果性自检**：同一受限子进程内固定切点 `[max(1, warmup_bars // 2), int(n*0.3), int(n*0.6), int(n*0.9)]` 去重，执行 `default_rng(20250101)` 小扰动、`× 10.0` 大扰动、`cut > warmup_bars` 截断对比；所有切点均须断言 `NaN` 掩码完全一致且重叠有限行 `max|Δ| == 0`，仅 **`cut > warmup_bars` 的切点（含截断测试）**强制断言有限重叠行数 `> 0`（严禁空集默认 `0` 误过）。
 
 ### 7. 特征库清理（v1 关闭）
 * v1 整体关闭特征自动清理，保证历史策略 100% 可复现；未来若启用，仅从 VIEW 与宽表排除，`.py` 源文件永不删除。
@@ -175,7 +175,7 @@
  2. **禁止 AI 直连数据库、接触回测执行与盲测**：禁止 AI 直连 `train.duckdb`/`blind.duckdb`、禁止执行回测逻辑、禁止把盲测结果喂回 AI Prompt、禁止 AI 读 `config.yml` 或原始 Parquet 目录、禁止 `run-blind` 写 `trials.jsonl`、禁止启用 OS 双账号隔离。
  3. **禁止默认落盘与搜索层读取逐笔明细**：默认不生成 `trades.parquet`，`run-train` 严禁接受 `--dump-trades`，禁止 AI 读取任何逐笔明细。
  4. **禁止策略缓存**：禁止建立策略编译缓存、回测结果缓存、LRU 内存缓存或中间产物复用。
- 5. **禁止原子目录替换与增量局部构建**：禁止 `build_<id>/` 双版本目录切换与 `os.replace`；禁止按指标局部增量覆盖调度；禁止多表动态 `LEFT JOIN` VIEW 自动扩列。
+ 5. **禁止原子目录替换与增量局部构建**：禁止 `build_<id>/` 双版本目录切换；禁止按指标局部增量覆盖调度；禁止多表动态 `LEFT JOIN` VIEW 自动扩列。仅允许 `features_5m.parquet` / `features_1h.parquet` 先写同目录 `.tmp` 文件，在全部校验通过后再通过 `os.replace` 覆盖目标文件（失败则删除 `.tmp`）。
  6. **禁止手写 `meta`、软删除与删 `.py`**：禁止手写特征 `meta` 文件驱动拼表；禁止 `META` 混入 `direction`；禁止清理特征时删除 `.py` 源文件或做软删除过渡期。
  7. **禁止独立密钥系统与代码硬编码密钥**：禁止 Vault/密钥轮换服务；禁止在代码、日志、异常或测试里硬编码或明文打印 OCI PAR URL（必须经 `redact()` 脱敏为 `<REDACTED_PAR_URL>`）。
  8. **禁止投机性抽象层**：搜索引擎禁止 `LLMProvider`/Agent Adapter 等多模型抽象层，三层内部禁止为了扩展性引入抽象基类/工厂接口。
@@ -190,7 +190,7 @@
 17. **禁止隐式额外止损与引擎内置裁决**：禁止注入除系统级 `2%` 强平外的任何隐式止损；禁止引擎内置业务晋级阈值或门禁裁决。
 18. **禁止额外交易成本与 `1m` 盘中撮合**：锁定 `spread_only`，禁注入佣金/过夜利息/滑点，禁用 `1m` 判定盘中 SL/TP 顺序。
 19. **禁止自然日历补齐、非 `shift` 未来函数、起点依赖累加与 `scipy.signal`**：禁 `reindex`/前向填充造休市空 bar；禁 `scipy.signal`、`rolling(center=True)`、`interpolate`、`[::-1]`、`np.roll`、`cumsum`/`cumprod`/`cummax`/`cummin`/`expanding`、`resample`/`groupby`/`asfreq`/`aggregate`、`random`/`default_rng`/`time`/`uuid`、`talib.set_*`、`talib.<EXCLUDED>`、`eval`/`exec`/`getattr`/`__import__`、`open`、I/O 调用（豁免 `.to_numpy`/`.to_frame`/`.to_dict`/`.to_list`）；禁 pandas 3.x CoW 链式赋值。
-20. **禁止自定义特征输出布尔/低基数信号与原地修改已入库 `.py`**：禁输出 `bool` 或 `nunique <= 8` 信号；已移入 `custom_features/` 的 `.py` 不可变（唯一例外：全量 `build` 触发 `0 inf` 失败时经人工显式签字撤回并记入 tag message）。
+20. **禁止自定义特征输出布尔/低基数信号与原地修改已入库 `.py`**：禁输出 `bool` 或 `nunique <= 8` 信号；已移入 `custom_features/` 的 `.py` 不可变（唯一例外：全量 `build` 触发 `0 inf` 失败、运行时异常、或全量产物全 `NULL`/退化时经人工显式签字撤回并记入 tag message）。
 21. **禁止省略 `exit`、空逻辑列表、重复 `symbols` 与未授权风控标量**：启用方向必填 `exit`；`and`/`or` $\ge 2$ 子节点；`symbols` 唯一；风控标量禁超离散白名单。
 22. **禁止原地修改已入库特征列口径**：`catalog.yaml` 与宽表列名只增不改。
 23. **禁止回测引擎 `SELECT *` 与 `run-train` 接受 `--out-report`/`--attribution`**：引擎按引用列投影查询；事后归因一律写入 `notes.jsonl`。

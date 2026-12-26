@@ -1,6 +1,6 @@
 # Quant Platform — 操作手册与命令行闭环速查
 
-> **对齐规范**：`docs/DECISIONS.md` (`v2.5.4`) / `docs/INTERFACES.md` (`v2.5.4`) / `docs/BUILD_PLAN.md` (`v2.5.4`) / `docs/LAYER_ACCEPTANCE.md` (`v2.5.4`) / `AGENTS.md` (`v1.4`)
+> **对齐规范**：`docs/DECISIONS.md` (`v2.5.5`) / `docs/INTERFACES.md` (`v2.5.5`) / `docs/BUILD_PLAN.md` (`v2.5.5`) / `docs/LAYER_ACCEPTANCE.md` (`v2.5.5`) / `AGENTS.md` (`v1.5`)
 >
 > **运行原则**：仅支持 POSIX/Linux、Python `>=3.12,<3.13`；严禁 `pip install -e .`，统一 `cd <repo> && python -m ...`；严禁全局 `export QUANT_CONFIG`（CLI 一律单命令内联传参，测试一律 `env -u QUANT_CONFIG pytest`）。
 

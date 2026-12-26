@@ -25,6 +25,19 @@ from data_layer.validate_raw import BASE_NUMERIC_COLUMNS
 PARQUET_COMPRESSION = "snappy"
 PARQUET_ROW_GROUP_SIZE = 49152  # inside 32k-64k contract window
 
+_CUSTOM_EXEC_ERRS = (
+    ArithmeticError,
+    AttributeError,
+    IndexError,
+    KeyError,
+    LookupError,
+    NameError,
+    NotImplementedError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
+
 
 class FeatureError(ValueError):
     """Raised when feature computation, custom output validation, or ASOF alignment fails."""
@@ -130,7 +143,14 @@ def _load_custom_callable(spec: CustomFeatureSpec) -> Callable[[pd.DataFrame], p
             feature_name=spec.name,
         )
     module = importlib.util.module_from_spec(loader)
-    loader.loader.exec_module(module)
+    try:
+        loader.loader.exec_module(module)
+    except _CUSTOM_EXEC_ERRS as exc:
+        raise FeatureError(
+            f"custom feature '{spec.name}' load failed: {type(exc).__name__}",
+            stage="features",
+            feature_name=spec.name,
+        ) from None
     fn = getattr(module, "compute", None)
     if not callable(fn):
         raise FeatureError(
@@ -149,12 +169,28 @@ def _run_custom_feature(
     symbol: str,
 ) -> dict[str, np.ndarray]:
     """Execute one custom feature on its declared depends_on slice and validate output."""
-    idx = pd.RangeIndex(n_rows)
-    inp_data = {dep: np.ascontiguousarray(col_arrays[dep], dtype=np.float64).copy() for dep in spec.depends_on}
-    inp_df = pd.DataFrame(inp_data, index=idx)
     if n_rows == 0:
         return {out_col: np.array([], dtype=np.float64) for out_col in spec.outputs}
-    out = fn(inp_df)
+    valid_mask = np.ones(n_rows, dtype=bool)
+    for dep in spec.depends_on:
+        dep_arr = np.ascontiguousarray(col_arrays[dep], dtype=np.float64)
+        valid_mask &= ~np.isnan(dep_arr)
+    if not valid_mask.any():
+        return {out_col: np.full(n_rows, np.nan, dtype=np.float64) for out_col in spec.outputs}
+    start = int(np.flatnonzero(valid_mask)[0])
+    m = n_rows - start
+    idx = pd.RangeIndex(m)
+    inp_data = {dep: np.ascontiguousarray(col_arrays[dep][start:], dtype=np.float64).copy() for dep in spec.depends_on}
+    inp_df = pd.DataFrame(inp_data, index=idx)
+    try:
+        out = fn(inp_df)
+    except _CUSTOM_EXEC_ERRS as exc:
+        raise FeatureError(
+            f"custom feature '{spec.name}' raised {type(exc).__name__} for symbol={symbol}",
+            stage="features",
+            feature_name=spec.name,
+            symbol=symbol,
+        ) from None
     if not isinstance(out, pd.DataFrame):
         raise FeatureError(
             f"custom feature '{spec.name}' must return a DataFrame for symbol={symbol}",
@@ -169,7 +205,7 @@ def _run_custom_feature(
             feature_name=spec.name,
             symbol=symbol,
         )
-    if len(out) != n_rows or not out.index.equals(idx):
+    if len(out) != m or not out.index.equals(idx):
         raise FeatureError(
             f"custom feature '{spec.name}' output index misaligned for symbol={symbol}",
             stage="features",
@@ -202,7 +238,9 @@ def _run_custom_feature(
                 feature_name=spec.name,
                 symbol=symbol,
             )
-        result[out_col] = arr
+        full_arr = np.full(n_rows, np.nan, dtype=np.float64)
+        full_arr[start:] = arr
+        result[out_col] = full_arr
     return result
 
 
@@ -331,14 +369,15 @@ def build_features(
     threads: int = DEFAULT_THREADS,
     temp_directory: Path | str | None = None,
     progress_stream: TextIO | None = None,
+    write_tmp: bool = False,
 ) -> FeaturesResult:
     """Stream per-symbol 5m/1h features and ASOF LEFT JOIN directly to Parquet."""
     out_dir = Path(wide_parquet_dir)
     if out_dir.is_symlink():
         raise FeatureError("wide_parquet_dir must not be a symlink", stage="features")
     out_dir.mkdir(parents=True, exist_ok=True)
-    features_5m_path = out_dir / "features_5m.parquet"
-    features_1h_path = out_dir / "features_1h.parquet"
+    features_5m_path = out_dir / ("features_5m.parquet.tmp" if write_tmp else "features_5m.parquet")
+    features_1h_path = out_dir / ("features_1h.parquet.tmp" if write_tmp else "features_1h.parquet")
     for p in (features_5m_path, features_1h_path):
         if p.is_symlink():
             raise FeatureError(f"{p.name} must not be a symlink", stage="features")
@@ -370,17 +409,20 @@ def build_features(
     total_rows_5m = 0
     total_rows_1h = 0
 
-    writer_1h = pq.ParquetWriter(
-        features_1h_path,
-        schema_1h,
-        compression=PARQUET_COMPRESSION,
-    )
-    writer_5m = pq.ParquetWriter(
-        features_5m_path,
-        schema_5m,
-        compression=PARQUET_COMPRESSION,
-    )
+    writer_1h: pq.ParquetWriter | None = None
+    writer_5m: pq.ParquetWriter | None = None
+    succeeded = False
     try:
+        writer_1h = pq.ParquetWriter(
+            features_1h_path,
+            schema_1h,
+            compression=PARQUET_COMPRESSION,
+        )
+        writer_5m = pq.ParquetWriter(
+            features_5m_path,
+            schema_5m,
+            compression=PARQUET_COMPRESSION,
+        )
         for sym in sorted(symbols):
             t0 = time.monotonic()
             base_1h = aggregate(
@@ -470,9 +512,16 @@ def build_features(
             del joined_sym, joined_ts, joined_cols, sym_5m, ts_5m, table_5m
             gc.collect()
             _log_progress(progress_stream, sym, n_5m, n_1h, time.monotonic() - t0)
+        succeeded = True
     finally:
-        writer_1h.close()
-        writer_5m.close()
+        if writer_1h is not None:
+            writer_1h.close()
+        if writer_5m is not None:
+            writer_5m.close()
+        if not succeeded and write_tmp:
+            for tmp_path in (features_1h_path, features_5m_path):
+                if not tmp_path.is_symlink():
+                    tmp_path.unlink(missing_ok=True)
 
     return FeaturesResult(
         symbols_5m=symbols_5m,

@@ -1,6 +1,6 @@
 # 三层接口与交互契约规范（`INTERFACES.md`）
 
-> **定位**：v2.5.4 正式封板契约（基于 v2.5.1–v2.5.3 合入 TA-Lib 0.8.4 / DuckDB 2.0.1 / pandas 3.1.2 / pyarrow 27 / PyYAML 6.0.5 / mypy 2.5.0 实测修正、排除表 33 项签字、`ASOF ORDER BY m.ts`、`BUILD_ID` 大小写双路校验与全 21 品种压测收口）。本文档定义单 Repo 三子目录（`data_layer/`、`backtest_engine/`、`strategy_search/`）之间**全部跨层交互边界、数据格式、CLI 入口、资源约束与校验规则**。
+> **定位**：v2.5.5 正式封板契约（基于 v2.5.1–v2.5.3 合入 TA-Lib 0.8.4 / DuckDB 2.0.1 / pandas 3.1.2 / pyarrow 27 / PyYAML 6.0.5 / mypy 2.5.0 实测修正、排除表 33 项签字、`ASOF ORDER BY m.ts`、`BUILD_ID` 大小写双路校验与全 21 品种压测收口）。本文档定义单 Repo 三子目录（`data_layer/`、`backtest_engine/`、`strategy_search/`）之间**全部跨层交互边界、数据格式、CLI 入口、资源约束与校验规则**。
 >
 > **配套文档**：`DECISIONS.md`（架构、Negative List 与反过度工程铁律）
 >
@@ -201,6 +201,8 @@ def compute(df):
     ...
 ```
 
+- **`build` 运行切片约定**：`build` 运行自定义 `compute(df)` 时，从该标的 `depends_on` 首次全部非 `NULL` 的行起切片喂入（配 `RangeIndex`），前导行填回 `NaN`；若整列全 `NULL` 则输出全 `NaN`。
+
 ### 3. CLI 命令、JSON 返回与退出码
 - **路径与符号链接通用硬约束**：`check-feature` 与 `build` 读取 `_drafts/`、`custom_features/` 时，同样强制父目录及目标 `.md`/`.py` 文件均非符号链接（`not p.is_symlink()`）且 `resolve().is_relative_to(base_dir.resolve())`；`<feature_name>` / `outputs` 强制 **`re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)`** 且不在 `{on,off,yes,no,true,false,null}` 中（防 PyYAML `0x1f`/`1_000`/`007`/`12:30` 与布尔碰撞）。
 - **单特征即时门禁（作用于 `strategy_search/_drafts/`，跑完整 4 道门禁）**：
@@ -208,15 +210,15 @@ def compute(df):
   - **Gate 1（`≤ 120 行` 单一 `ast.NodeVisitor` + 并列 `≤ 10 行` 源码/注释文本预扫描，合计预算 `≤ 130 行`，不运行代码）**：文本预扫描拦截源码及注释中 `blind`/`--dump-trades` 子串（同归 `failed_gate: "gate_1"`）。AST 仅允许导入 `numpy`、`pandas`、`talib`、`math`（无 `scipy.signal`，禁止 `from ... import *`）；`visit_ImportFrom` 同步检查被导入符号名（`alias.name`，含 `as` 别名）不得命中禁用集合；封禁 `§二.3` 全部排除的 TA-Lib 函数、内置名 `getattr`/`setattr`/`delattr`/`eval`/`exec`/`compile`/`__import__`/`open`/`globals`/`locals`/`vars`/`dir`/`breakpoint`/`input`/`type`/`object`/`slice`；禁所有 `attr.startswith("_")`（全面封禁 dunder 属性访问）、`talib.abstract`/`talib.set_*`、`empty`/`empty_like`/`bfill`/`ffill`/`interpolate`/`roll`/`eval`/`query`/`rank`/`sort_index`/`sort_values`/`flip`/`flipud`/`gradient`/`convolve`/`cumsum`/`cumprod`/`cummax`/`cummin`/`expanding`/`resample`/`groupby`/`asfreq`/`aggregate`/`random`/`default_rng`/`RandomState`/`seed`/`time`/`now`/`today`/`uuid`/`fromfile`/`io`/`tofile`；禁 `read_*`/`to_*` I/O 方法（**明确豁免 `.to_numpy`/`.to_frame`/`.to_dict`/`.to_list`**）及无前缀 NumPy I/O 函数 `save`/`savez`/`savez_compressed`/`savetxt`/`load`/`loadtxt`/`genfromtxt`/`fromregex`；禁 `fillna(method=...)`、`rolling(center=True)`、`[::-1]`、负数或变量参数 `shift`/`diff`/`pct_change`（**须同时检查位置参数 `args` 与关键字参数 `keywords`**）；节点 $\le 300$。
   - **Gate 2（契约/依赖/参数，不运行代码）**：`.md` 头部 YAML 同用拒重复键/alias/merge `SafeLoader`，只比对 `.md` 头部 YAML 与 `META` **同名 6 键严格相等**（另验 `degenerate_fill` 为含非空 `note` 的字典）；`name`/`outputs` 满足 `[a-z][a-z0-9_]{0,63}` 且禁 PyYAML 保留词、`outputs` 禁以 `_1h` 结尾与撞名；`depends_on` 禁引用自定义特征且禁含 `ts`；**仅在已知周期参数位（`rolling`/`ewm`/`talib.*`/`META["periods"]`）** 校验 `PERIODS` 整数字面量（`talib.*` 禁非周期 kwargs）；`ewm(...)` 仅允许使用 `span=<PERIODS整数字面量>` 且必传 `adjust=False`（禁 `alpha`/`com`/`halflife`，允 `min_periods`/`ignore_na`）；`shift(k)` 为正整数且 `k <= warmup_bars`，`warmup_bars <= 720`。
   - **Gate 3（沙箱试跑，`subprocess.run(timeout=...)` + `resource.setrlimit(RLIMIT_AS)`）**：子进程环境变量强制设置 `OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`、`MKL_NUM_THREADS=1`、`MALLOC_ARENA_MAX=2`，有效 `RLIMIT_AS = min(target, hard_limit)`（默认目标 `>= 1024MB`，不开 `-W error`）；**`numpy.load(..., allow_pickle=False)` 只读传数**；**双标的采样**（`train` 视图内取「字母序首标的 + 有效 train bar 最多的标的」，去重；单标的夹具退化为 1 个），自各自 `depends_on` **首次全部非 `NULL` 行**起按 `ts` 升序取至多 `5000` 根有效 bar（不足取全部；若 **`int(n * 0.3) <= warmup_bars`** 则报 `failed_gate: "insufficient_sample"` 拒跑）；输出索引对齐、全 `float64`（禁 `bool`）、0 `inf`、`warmup_bars` 后 0 `NaN`、每列 `nunique > 8`（预热期 `NaN` 满足 SQL `NULL` 掩码约定）。
-  - **Gate 4（确定性因果检验）**：同一受限子进程内，固定切点 **`[max(1, warmup_bars // 2), int(n*0.3), int(n*0.6), int(n*0.9)]`** 去重，执行 (a) 固定种子 `default_rng(20250101)` 切点后 `× (1 + uniform(-1e-9, 1e-9))`、(b) 切点后 `× 10.0` 大扰动、(c) `cut > warmup_bars` 时直接传 `df.iloc[:cut]` 截断对比；三者均须断言**有限重叠行数 `> 0`**（严禁空集默认 `0` 误过）、`NaN` 掩码完全一致且重叠有限行 `max|Δ| == 0`。
+  - **Gate 4（确定性因果检验）**：同一受限子进程内，固定切点 **`[max(1, warmup_bars // 2), int(n*0.3), int(n*0.6), int(n*0.9)]`** 去重，执行 (a) 固定种子 `default_rng(20250101)` 切点后 `× (1 + uniform(-1e-9, 1e-9))`、(b) 切点后 `× 10.0` 大扰动、(c) `cut > warmup_bars` 时直接传 `df.iloc[:cut]` 截断对比；所有切点均须断言 `NaN` 掩码完全一致且重叠有限行 `max|Δ| == 0`，仅 **`cut > warmup_bars` 的切点（含截断测试）**强制断言有限重叠行数 `> 0`（严禁空集默认 `0` 误过）。
   - PASS 后自动将成对 `.md` + `.py` 移入 `strategy_search/custom_features/`（同名直接拒绝）。
   - stdout 固定 **JSON**（`json.dumps(..., allow_nan=False)`；退出码：`0`=pass，`1`=门禁失败，`2`=用法/样本不足/IO 错误）：
     `{"status": "pass|fail", "feature": "...", "failed_gate": "md_schema|meta_mismatch|gate_1|gate_2|gate_3|gate_4|insufficient_sample|internal_error|null", "reason": "..."}`
 - **全量重建**：
   `python -m data_layer.cli build`
-  - 全程持有 **`fcntl.flock(LOCK_EX | LOCK_NB)`** 非阻塞排他锁；先删除 `train.duckdb`、`catalog.yaml` 与 `BUILD_ID` 文件（不删除 `blind.duckdb`；首次冷启动若 `blind.duckdb` 不存在则顺手创建其视图）；
-  - 对 `custom_features/` 仅重跑轻量 **Gate 1 + Gate 2**；逐标的完成原始校验（含 `volume` 空/零有波动诊断汇总，非阻断写入 `warnings`）、`FIRST`/`LAST` 聚合（含原始 `mid_*`）、特征计算（`np.isnan`→SQL `NULL`）、`ASOF LEFT JOIN` 与单一宽表 Parquet 流式写出，全阶段**严禁回显 2025+ 数值或时间戳**；断言全数值列 `0 inf` 与跨层标的集合完全一致；
-  - 成功后写出 `features_5m.parquet`、`features_1h.parquet`、`train.duckdb`、`catalog.yaml`（无中间宽表文件需清理），**最后一步写入 `BUILD_ID`**；对 `custom_features/` 新列失败时精确报 **`feature_name + symbol`**；URL 经 `redact()` 脱敏为 `<REDACTED_PAR_URL>`。
+  - 全程持有 **`fcntl.flock(LOCK_EX | LOCK_NB)`** 非阻塞排他锁；**重建完成并校验通过前不删除历史产物**，且空 `raw_parquet_dir`（0 文件或 0 品种）必须报错拒跑；
+  - 对 `custom_features/` 仅重跑轻量 **Gate 1 + Gate 2**；逐标的完成原始校验（含 `volume` 空/零有波动诊断汇总，非阻断写入 `warnings`）、`FIRST`/`LAST` 聚合（含原始 `mid_*`）、特征计算（`np.isnan`→SQL `NULL`）、`ASOF LEFT JOIN` 与同目录 `.tmp` 宽表 Parquet 流式写出，全阶段**严禁回显 2025+ 数值或时间戳**；断言全数值列 `0 inf` 与跨层标的集合完全一致；预检及构写 `.tmp` 阶段（lock/git/config/symlink/raw_validate/非空校验/Gate 1-2/写 `.tmp`/跨层标的一致性/计算 `build_id`）任一失败时，删除 `.tmp` 并保留原有一致的宽表、`train.duckdb`、`catalog.yaml` 与 `BUILD_ID`；
+  - 校验通过进入提交阶段后，先删 `BUILD_ID`，再 `os.replace` 替换 `features_5m.parquet` / `features_1h.parquet`、重建 `train.duckdb`（`blind.duckdb` 仍遵循分支 A：仅首次不存在时创建，常规 `build` 不删除且不写打开）、写 `catalog.yaml`（无中间宽表文件需清理），**最后一步写入新 `BUILD_ID`**（此阶段失败确保 `BUILD_ID` 不存在）；对 `custom_features/` 新列失败时精确报 **`feature_name + symbol`**；URL 经 `redact()` 脱敏为 `<REDACTED_PAR_URL>`。
   - stdout 固定 **JSON**（`json.dumps(..., allow_nan=False)`；退出码：`0`=成功，`1`=阶段失败，`2`=配置或 IO 错误）：
     `{"status": "ok|error", "build_id": "a1b2c3d4e5f6", "catalog_path": "...", "stage": "raw_validate|aggregate|features|merge|asof|view|null", "warnings": [], "reason": null}`
 

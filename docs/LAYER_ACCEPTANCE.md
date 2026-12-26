@@ -1,8 +1,8 @@
 # 三层独立黑盒验收与封板卡（`LAYER_ACCEPTANCE.md`）
 
-> **版本**：v2.5.4（2026-12-23，对齐契约 v2.5.4 与 Stage -1 全量实测收口）
+> **版本**：v2.5.5（2026-12-23，对齐契约 v2.5.5 与 Stage -1 全量实测收口）
 >
-> **基准规范**：`docs/DECISIONS.md` (v2.5.4)、`docs/INTERFACES.md` (v2.5.4)（**冻结唯一规范，本卡不改动它们**）。本文档属一次性验收清单，全部封板（`layer3-v1.0`）后归档。
+> **基准规范**：`docs/DECISIONS.md` (v2.5.5)、`docs/INTERFACES.md` (v2.5.5)（**冻结唯一规范，本卡不改动它们**）。本文档属一次性验收清单，全部封板（`layer3-v1.0`）后归档。
 >
 > **红线**：不建多仓库、不拆 PyPI 包、不加抽象接口/插件框架、不写治理脚本或状态台账全家桶。冻结证据仅靠 **Git Tag + 现有 `pytest` + 3 行 `git diff`**。
 
@@ -41,7 +41,7 @@
    git diff --name-only layer2-v1.0..HEAD -- backtest_engine/ tests/test_backtest_engine.py
    ```
    正常应为空。改动共享文件（`tests/test_boundaries.py`、`tests/conftest.py`、`pyproject.toml`、`requirements.lock`、`docs/INTERFACES.md`）须单独 commit 并重跑受影响层测试。
-6. **Tag 规则**：永不删/改/移旧 tag（只增 `v1.1`、`v1.2`），tag message 写清：契约版本（v2.5.4）、环境版本指纹（Python/DuckDB/TA-Lib/`requirements.lock` sha256）、`build_id`（L1）及 NOTE backlog。免重审白名单（改动只需跑 3 条 `INV`）：`hint` 文本、注释/docstring、日志文案、`README`（**免重审只免审计、不免重建**：任何 `data_layer/` 改动含注释均会改变 `BUILD_ID`）。
+6. **Tag 规则**：永不删/改/移旧 tag（只增 `v1.1`、`v1.2`），tag message 写清：契约版本（v2.5.5）、环境版本指纹（Python/DuckDB/TA-Lib/`requirements.lock` sha256）、`build_id`（L1）及 NOTE backlog。免重审白名单（改动只需跑 3 条 `INV`）：`hint` 文本、注释/docstring、日志文案、`README`（**免重审只免审计、不免重建**：任何 `data_layer/` 改动含注释均会改变 `BUILD_ID`）。
 7. **L1 回溯级联计价**：L1 改代码默认只允许「不改变列集/数值口径」的 bug 修复；一旦改变 `build_id` 计算口径，必须**人工显式批准**并承认级联（重新评估/重建正式数据并重跑 L2/L3 受影响验收）。
 
 ---
@@ -61,7 +61,7 @@
 | L1-4 | `[I-§二.2]` | `ASOF` 无未来函数 | epoch 探针 vs 独立暴力 oracle 100% 满足 `h.ts+1h <= m.ts+5m`（`00:50` 看 `23:00` 或 `NULL`；`00:55`/`01:00`/`01:05` 同看 `00:00`）；首个 1h 收盘前为 `NULL` |
 | L1-5 | `[I-§二.2]` | `volume` `NaN` 与原始 `mid_*` | 乱序 1m + `threads>1` 与 oracle bit-equal；`mid_*` 直聚原始列；裁剪末尾未满桶；`volume` `NaN`→`NULL` 且桶得 `0.0` 下游有限，`-1`/`inf` Fail-Fast 且不回显值 |
 | L1-6 | `[I-§二.2]` | 物理顺序与禁 `union_by_name` | 第二文件缺列必 fail（不静默补 `NULL`）；文件内倒序与重复 `(symbol, ts)` 必 fail；非零填充文件名按 `min_ts` 排定不误报 |
-| L1-7 | `[I-§二.1/§四.3]` | 失败态与 `BUILD_ID` 安全 | 早/晚阶段注入失败后 **`BUILD_ID` 均不存在**（不强求 `train.duckdb` 不存在，关键是 Runner 拒认）；已写出部分产物保留；2025+ 报错不回显真实行情值/ts；修改指纹 5 要素之一（含 `requirements.lock` sha256）则 `build_id` 必变、未变则幂等；脏/无提交 git 必拦（含非仓库 `cwd` 调用）；`flock(LOCK_EX\|LOCK_NB)` 并发快退；`BUILD_ID` 无尾换行 |
+| L1-7 | `[I-§二.1/§四.3]` | 失败态与 `BUILD_ID` 安全 | **重建完成并校验通过前不删除历史产物**：预检及构写 `.tmp` 阶段（lock/git/config/symlink/raw_validate/非空校验/Gate 1-2/写 `.tmp`/跨层标的一致性/计算 `build_id`）注入失败后删除 `.tmp` 并保留原有一致的宽表、`train.duckdb`、`catalog.yaml` 与 `BUILD_ID`；校验通过进入提交阶段后（先删 `BUILD_ID` → `os.replace` → 重建 `train.duckdb` → 写 `catalog.yaml` → 写新 `BUILD_ID`）注入失败时确保 **`BUILD_ID` 不存在**；`blind.duckdb` 遵循分支 A；2025+ 报错不回显真实行情值/ts；修改指纹 5 要素之一（含 `requirements.lock` sha256）则 `build_id` 必变、未变则幂等；脏/无提交 git 必拦（含非仓库 `cwd` 调用）；`flock(LOCK_EX\|LOCK_NB)` 并发快退；`BUILD_ID` 无尾换行 |
 | L1-8 | `[I-§二.1]` | `blind.duckdb` 保留与动态性（分支 A） | Scratch 四目录新增 1 `5m` + 1 `1h` 自定义特征重建：`blind.duckdb` **未被删除且未写打开（`inode` 与 `mtime` 均不变）**；两库元数据列名集合一致；改 `BUILD_ID` 后**不重建视图**即由 `build_meta` 返新值（且 `BUILD_ID` 为 0 字节空文件或带尾 `\n`/`\t`/`\r` 时校验必报 `dataset_unavailable`） |
 | L1-9 | `[I-§四]` | `check-feature` 四门禁 | **8 个固定多样正例**全 PASS（含 `zscore_close_24`、`ewm(span=24, adjust=False)`、`talib.RSI(12).shift(1)`、多输出协同掩码、`1h`、`np.full+.to_numpy().copy()`、局部辅助变量、keyword `talib.MACD(12,24,12)`）；前视 z-score / `warmup=720,n=740`（`insufficient_sample`）/ 常数列 / bool / warmup 后 NaN / `np.empty` / `np.memmap` / `talib.MAXINDEX` / `cumsum` / `resample('1h').last()` / `shift(periods=-1)` / `ewm(adjust=True)` / symlink / 坏名（`0x1f`/`on`）/ **源码或注释含 `blind`/`--dump-trades`** 全拒且不移入；双标的采样；PASS 自动移入且同名再跑必拒；stdout 严格 4 键 JSON `allow_nan=False` |
 | L1-10 | `[I-§三]` | **`catalog.yaml` schema（I-2）** | `base_columns` 恰 13 列；含 `git_tree`/`talib_version`/`raw_fingerprint_sha256`/`requirements_lock_sha256`；`talib` 键集 == registry 展开名（含 `tf`/`warmup_bars`/必要 `hint`，不含 `INTERFACES §二.3` 排除项且 `warmup_bars >= lookback`、全列名满足 `[a-z][a-z0-9_]{0,63}` 且无小数点 `.`）；`custom` 键集 == `custom_features/`（1h 带 `_1h`）；`build_id` 与文件一致；无资金字段 |

@@ -44,6 +44,7 @@ _BASE_ALL_SET = frozenset(BASE_COLUMNS)
 _BASE_NUMERIC_SET = frozenset(BASE_NUMERIC_COLUMNS)
 _BASE_1H_SET = frozenset(f"{c}_1h" for c in BASE_NUMERIC_COLUMNS)
 _SHIFT_FUNCS = frozenset({"shift", "diff", "pct_change"})
+_CALL_ONLY_METHODS = frozenset({"rolling", "ewm", "shift", "diff", "pct_change", "fillna"})
 _EWM_ALLOWED_KWARGS = frozenset({"span", "adjust", "min_periods", "ignore_na"})
 _EWM_FORBIDDEN_KWARGS = frozenset({"alpha", "com", "halflife"})
 
@@ -112,6 +113,15 @@ _FORBIDDEN_NAMES = frozenset(
         "memmap",
         "DataSource",
         "npyio",
+        "ctypeslib",
+        "ctypes",
+        "compat",
+        "sys",
+        "modules",
+        "testing",
+        "format",
+        "open_memmap",
+        "write_array",
     }
 )
 _ALL_FORBIDDEN = _FORBIDDEN_BUILTINS | _FORBIDDEN_NAMES | _UNPREFIXED_NUMPY_IO | EXCLUDED
@@ -211,8 +221,9 @@ def _prescan_forbidden_text(source: str) -> str | None:
 class _Gate1Visitor(ast.NodeVisitor):
     """Single AST NodeVisitor enforcing Gate 1 import, attribute, slice, and call rules."""
 
-    def __init__(self) -> None:
+    def __init__(self, call_func_ids: set[int]) -> None:
         self.error: str | None = None
+        self.call_func_ids = call_func_ids
 
     def _fail(self, msg: str) -> None:
         if self.error is None:
@@ -226,6 +237,8 @@ class _Gate1Visitor(ast.NodeVisitor):
             for part in parts[1:]:
                 if part.startswith("_") or _is_bad_token(part):
                     self._fail(f"forbidden import path '{alias.name}'")
+            if alias.asname and (alias.asname.startswith("__") or _is_bad_token(alias.asname)):
+                self._fail(f"forbidden import alias '{alias.asname}'")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -243,16 +256,20 @@ class _Gate1Visitor(ast.NodeVisitor):
                 self._fail("wildcard import '*' is not allowed")
             elif alias.name.startswith("_") or _is_bad_token(alias.name):
                 self._fail(f"forbidden imported symbol '{alias.name}'")
+            if alias.asname and (alias.asname.startswith("__") or _is_bad_token(alias.asname)):
+                self._fail(f"forbidden import alias '{alias.asname}'")
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if _is_bad_token(node.id):
+        if node.id.startswith("__") or _is_bad_token(node.id):
             self._fail(f"forbidden identifier '{node.id}'")
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if node.attr.startswith("_") or _is_bad_token(node.attr):
             self._fail(f"forbidden attribute '{node.attr}'")
+        elif node.attr in _CALL_ONLY_METHODS and id(node) not in self.call_func_ids:
+            self._fail(f"method '{node.attr}' must be called directly")
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -264,6 +281,8 @@ class _Gate1Visitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            self._fail("dynamic call target is not allowed")
         name = (
             node.func.attr
             if isinstance(node.func, ast.Attribute)
@@ -311,7 +330,8 @@ def check_gate1(source: str) -> GateResult:
             failed_gate="gate_1",
             reason=f"AST node count {node_count} exceeds limit {MAX_AST_NODES}",
         )
-    visitor = _Gate1Visitor()
+    call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    visitor = _Gate1Visitor(call_func_ids)
     visitor.visit(tree)
     if visitor.error is not None:
         return GateResult(ok=False, failed_gate="gate_1", reason=visitor.error)
@@ -422,6 +442,18 @@ def _check_gate2_calls(
         elif isinstance(node, ast.ImportFrom) and node.module == "talib":
             for alias in node.names:
                 talib_fn_aliases[alias.asname or alias.name] = alias.name
+
+    call_func_ids = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in talib_aliases
+            and id(node) not in call_func_ids
+        ):
+            return f"talib.{node.attr}: must be called directly"
+        if isinstance(node, ast.Name) and node.id in talib_fn_aliases and id(node) not in call_func_ids:
+            return f"talib.{talib_fn_aliases[node.id]}: must be called directly"
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -577,6 +609,8 @@ def check_gate2(
     outputs = py_meta["outputs"]
     if not isinstance(outputs, list) or not outputs:
         return GateResult(ok=False, failed_gate="gate_2", reason="outputs must be a non-empty list")
+    if not all(isinstance(o, str) for o in outputs):
+        return GateResult(ok=False, failed_gate="gate_2", reason="outputs must contain only strings")
     if len(set(outputs)) != len(outputs):
         return GateResult(ok=False, failed_gate="gate_2", reason="outputs must contain unique names")
 
@@ -1121,8 +1155,19 @@ def run_gate3_gate4_sandbox(
             encoding="utf-8",
         )
 
-        # Clean child env: single-threaded BLAS + MALLOC_ARENA_MAX=2, never forward QUANT_CONFIG
-        child_env = {k: v for k, v in os.environ.items() if k != "QUANT_CONFIG"}
+        # Clean child env: minimal allowlist + single-threaded BLAS + MALLOC_ARENA_MAX=2
+        _env_allowlist = (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "PYTHONPATH",
+            "VIRTUAL_ENV",
+            "CONDA_PREFIX",
+            "LD_LIBRARY_PATH",
+        )
+        child_env = {k: os.environ[k] for k in _env_allowlist if k in os.environ}
         child_env["OPENBLAS_NUM_THREADS"] = "1"
         child_env["OMP_NUM_THREADS"] = "1"
         child_env["MKL_NUM_THREADS"] = "1"

@@ -240,10 +240,15 @@ def run_build(
     current_stage: str | None = None
     lock_fd: int | None = None
     build_id_path: Path | None = None
-    step4_passed = False
+    f5_tmp_path: Path | None = None
+    f1_tmp_path: Path | None = None
+    commit_started = False
 
     def _err(stage: str | None, msg: str, exit_code: int) -> tuple[BuildResult, int]:
-        if step4_passed and build_id_path is not None and not build_id_path.is_symlink():
+        for tmp_p in (f5_tmp_path, f1_tmp_path):
+            if tmp_p is not None and not tmp_p.is_symlink():
+                tmp_p.unlink(missing_ok=True)
+        if commit_started and build_id_path is not None and not build_id_path.is_symlink():
             build_id_path.unlink(missing_ok=True)
         clean = redact(msg, par_url)
         stream.write(f"[build] error stage={stage}: {clean}\n")
@@ -313,29 +318,40 @@ def run_build(
             threads=threads,
             temp_directory=wide_dir / "duckdb_tmp",
         )
+        if not raw_files or not val.symbols:
+            raise RawValidationError("no raw Parquet rows found (empty raw_parquet_dir)")
         warnings = list(val.warnings)
 
         custom_dir = actual_ws / "custom_features"
         talib_cols = frozenset(all_column_names())
         custom_features = validate_custom_features_dir(custom_dir, existing_talib_cols=talib_cols)
 
-        # Step 4: check symlinks upfront, then delete BUILD_ID FIRST (NEVER touch blind.duckdb)
+        # Step 4: symlink precheck before writing .tmp (never delete history before validation passes)
         current_stage = "features"
         train_db = duckdb_dir / "train.duckdb"
         train_wal = duckdb_dir / "train.duckdb.wal"
         blind_db = duckdb_dir / "blind.duckdb"
         catalog_path = actual_ws / "catalog.yaml"
         build_id_path = wide_dir / "BUILD_ID"
-        for p in (blind_db, build_id_path, train_db, train_wal, catalog_path):
+        f5_final = wide_dir / "features_5m.parquet"
+        f1_final = wide_dir / "features_1h.parquet"
+        f5_tmp_path = wide_dir / "features_5m.parquet.tmp"
+        f1_tmp_path = wide_dir / "features_1h.parquet.tmp"
+        for p in (
+            blind_db,
+            build_id_path,
+            train_db,
+            train_wal,
+            catalog_path,
+            f5_final,
+            f1_final,
+            f5_tmp_path,
+            f1_tmp_path,
+        ):
             if p.is_symlink():
                 raise BuildError(f"target path must not be a symlink: {p.name}", stage=None, exit_code=2)
-        step4_passed = True
-        _safe_unlink(build_id_path)
-        _safe_unlink(train_db)
-        _safe_unlink(train_wal)
-        _safe_unlink(catalog_path)
 
-        # Step 5: stream features + in-memory ASOF; assert cross-layer symbol equality
+        # Step 5: stream features + in-memory ASOF to .tmp; assert cross-layer symbol equality
         feat_res = build_features(
             raw_files,
             val.symbols,
@@ -345,6 +361,7 @@ def run_build(
             threads=threads,
             temp_directory=wide_dir / "duckdb_tmp",
             progress_stream=stream,
+            write_tmp=True,
         )
         for forbidden_tmp in ("wide_5m.parquet", "wide_1h.parquet"):
             if (wide_dir / forbidden_tmp).exists():
@@ -369,13 +386,23 @@ def run_build(
         if _BUILD_ID_RE.fullmatch(build_id) is None:
             raise BuildError("generated build_id is not 12 lowercase hex", stage=None, exit_code=1)
 
-        # Step 7: rebuild train.duckdb; create blind.duckdb ONLY if it does not exist
+        # Step 7: commit phase — invalidate BUILD_ID first, os.replace Parquets, rebuild train.duckdb
+        commit_started = True
+        _safe_unlink(build_id_path)
+        if feat_res.features_1h_path != f1_final:
+            os.replace(feat_res.features_1h_path, f1_final)
+        if feat_res.features_5m_path != f5_final:
+            os.replace(feat_res.features_5m_path, f5_final)
+        _safe_unlink(train_db)
+        _safe_unlink(train_wal)
+        _safe_unlink(catalog_path)
+
         current_stage = "view"
         train_where = f"ts >= {_quote_literal(TRAIN_START)} AND ts < {_quote_literal(BLIND_START)}"
         _create_views(
             train_db,
-            f5_path=feat_res.features_5m_path,
-            f1_path=feat_res.features_1h_path,
+            f5_path=f5_final,
+            f1_path=f1_final,
             build_id_path=build_id_path,
             where_clause=train_where,
             memory_limit=memory_limit,
@@ -385,8 +412,8 @@ def run_build(
             blind_where = f"ts >= {_quote_literal(BLIND_START)}"
             _create_views(
                 blind_db,
-                f5_path=feat_res.features_5m_path,
-                f1_path=feat_res.features_1h_path,
+                f5_path=f5_final,
+                f1_path=f1_final,
                 build_id_path=build_id_path,
                 where_clause=blind_where,
                 memory_limit=memory_limit,

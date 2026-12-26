@@ -130,5 +130,9 @@ def aggregate(
     """
 
     with open_duckdb(memory_limit=memory_limit, threads=threads, temp_directory=temp_directory) as con:
-        arrow_table: pa.Table = con.execute(sql, params).to_arrow_table()
+        arrow_table: pa.Table = (
+            con.sql(sql, params=params).to_arrow_table()
+            if params
+            else con.sql(sql).to_arrow_table()
+        )
     return _normalize_arrow_table(arrow_table)

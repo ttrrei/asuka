@@ -1,17 +1,17 @@
 # AGENTS.md — 编码执行守则（仅约束 Coding Agent，不用于策略搜索）
 
-> **版本**：v1.4（对齐契约 v2.5.4，2026-12-23）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
+> **版本**：v1.5（对齐契约 v2.5.5，2026-12-23）｜**适用对象**：按 `docs/BUILD_PLAN.md` 施工的 Coding Agent  
 > 本文档不重写规范，也不约束 `strategy_search/` 侧策略搜索 AI。遇到任何细节，一律回查唯一事实源；严禁凭记忆猜测。
 
 ## 1. 唯一规范、优先级与章节路由
 
-1. **`docs/DECISIONS.md` (v2.5.4) 与 `docs/INTERFACES.md` (v2.5.4)** — **冻结契约，jointly 最高效力，Coding Agent 严禁自行修改**（仅经人工签字后修订，如 Stage -1 后向 `INTERFACES §二.3` 追加排除项）。两者彼此冲突即 `SPEC-GAP`，停手报人工，不自行判定谁压谁。
-2. **`docs/BUILD_PLAN.md` (v2.5.4)** — Stage 施工顺序、验收判据与实物核验。
-3. **`docs/LAYER_ACCEPTANCE.md` (v2.5.4)** — 封板判据、缺陷分级与审计纪律。
-4. **本文档 `AGENTS.md` (v1.4)** — 执行纪律与升级协议。
+1. **`docs/DECISIONS.md` (v2.5.5) 与 `docs/INTERFACES.md` (v2.5.5)** — **冻结契约，jointly 最高效力，Coding Agent 严禁自行修改**（仅经人工签字后修订，如 Stage -1 后向 `INTERFACES §二.3` 追加排除项）。两者彼此冲突即 `SPEC-GAP`，停手报人工，不自行判定谁压谁。
+2. **`docs/BUILD_PLAN.md` (v2.5.5)** — Stage 施工顺序、验收判据与实物核验。
+3. **`docs/LAYER_ACCEPTANCE.md` (v2.5.5)** — 封板判据、缺陷分级与审计纪律。
+4. **本文档 `AGENTS.md` (v1.5)** — 执行纪律与升级协议。
 
 - **收紧不算冲突**：`BUILD_PLAN` / `LAYER_ACCEPTANCE` 在不违反契约前提下的收紧与细化必须执行（例：`INTERFACES §二.2` 允许 `FIRST`/`LAST` 或 `ARG_MIN`/`ARG_MAX`，`BUILD_PLAN` Stage 1 强制 `arg_min`/`arg_max` 且禁 `union_by_name`，按后者执行）。
-- **版本核对**：开工前确认四份基准文档头部均为 `v2.5.4`（若再升版如 `v2.5.5`，先停手报人工）；发现真冲突或 `SPEC-GAP` 立即停手，严禁自行脑补。
+- **版本核对**：开工前确认四份基准文档头部均为 `v2.5.5`（若再升版如 `v2.5.6`，先停手报人工）；发现真冲突或 `SPEC-GAP` 立即停手，严禁自行脑补。
 - **条款引用格式**：`INTERFACES` 用 `§章.节`（如 `§二.3`）；`DECISIONS` 用 `§章.节`（Negative List 为 `§五.1–35` 独立编号）；`LAYER_ACCEPTANCE` 用 `§章` + 判据编号（如 `L2-9`）。
 
 | Stage | 必读章节 | 关键产出 / 硬前置 |
@@ -19,7 +19,7 @@
 | Stage -1 | 无契约改动（探针结论供人工拍板） | `requirements.lock` + 脱敏探针汇总 + 5 项拍板 |
 | Stage 0 | `I §一.1/§六`、`D §一.4/§五.35/§六.4` | 骨架、`.gitignore`、`pyproject.toml`、`conftest.py`、`test_boundaries.py` |
 | Stage 1 | `I §二.1/§二.2`、`D §二.1` | `duckdb_util` / `validate_raw` / `aggregate` + `make_raw_1m()` |
-| Stage 2a | `I §二.3` | `talib_registry.py`（前置：`INTERFACES §二.3` 排除表人工签字；v2.5.4 已签字冻结 33 项） |
+| Stage 2a | `I §二.3` | `talib_registry.py`（前置：`INTERFACES §二.3` 排除表人工签字；v2.5.5 已签字冻结 33 项） |
 | Stage 2b | `I §二.1/§二.2/§三/§四.3`、`D §二.2/§二.5/§二.6` | Gate 1/2 + `features` / `build` / `cli` |
 | Stage 2c | `I §四/§四.3`、`D §二.6` | Gate 3/4 + `check-feature` → **L1-a → 人工打 `layer1-v1.0` → 人工跑 L1-b（`G0`）** |
 | Stage 3a | `I §五.1`、`D §三.1` | `yaml_rules` / `signals`（L1-b 期间可并行写 Stage 3a/3b 纯函数，commit 仍分层） |
@@ -49,7 +49,7 @@
   - 不得放松 AST/边界检查、绕过 dirty-tree/`flock` 锁、改弱/删/skip 已写红灯测试；不得用无正当理由的 `# type: ignore`、`# noqa`、`pytest.mark.skip`/`xfail` 或放宽 `ruff`/`mypy` 配置过关（正常 `pytest.mark.parametrize` 允许）。
   - 不得引入抽象基类/工厂/缓存/多模型适配器/额外依赖（`tulipy`、`pandas-ta-classic`、`truststore` 等）。`requirements.lock` 必须入 Git（`git check-ignore -v requirements.lock` exit 1），仅含运行时精确 pin（禁 dev 工具、`file://`、`-e`）。
   - `.gitignore` 严禁目录级反包含（如 `!strategy_search/strategies/**`），仅允许模板中逐条 `.gitkeep` 的反包含规则。
-  - **TA-Lib 排除表（`INTERFACES §二.3`）只读**：Agent 不得自行增删；Stage -1 发现的 A 级（`±inf`）未由人工签字回写前不得开工 Stage 2a（v2.5.4 已签字冻结 33 项）。
+  - **TA-Lib 排除表（`INTERFACES §二.3`）只读**：Agent 不得自行增删；Stage -1 发现的 A 级（`±inf`）未由人工签字回写前不得开工 Stage 2a（v2.5.5 已签字冻结 33 项）。
 - **跨层、封板、`BUILD_ID` 与 tag 权属**：
   - 每次只做当前 Stage；单次 commit 不混改两层。
   - **`data_layer/` 任何字节变动（含注释/docstring）都会改变 `BUILD_ID` 并使 `G0` 作废**；`layer1-v*` 封板后默认一字不动。新增自定义特征并调用封板 L1 CLI 生成新 `BUILD_ID`/特征产物属正常数据世代更新，不算重开 L1。免重审白名单（`hint`/注释/docstring/日志文案/`README`）只免审计、**不免重建**。
